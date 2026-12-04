@@ -1,0 +1,45 @@
+# RepoDoctor: context for Claude Code
+
+Autonomous agent that makes broken repositories runnable and *proves* it with a 6-rung
+verification ladder plus clean-room re-verification. Built as an internship-portfolio project.
+
+## Layout
+- `backend/repodoctor/`: Python package (CLI `repodoctor`)
+  - `analysis/scanner.py`: AST repo intelligence, module dependency graph
+  - `verify/ladder.py`: install → import → start → database → tests → deploy; `verify/probes.py` run inside the sandbox; `verify/cleanroom.py` rebuilds from the patch alone
+  - `diagnosis/classifier.py`: log → typed `Diagnosis`
+  - `repair/rules.py`: deterministic fixes; `repair/actions.py`: policy (tests/CI protected, command allowlist) + executor; `repair/llm.py`: optional LLM fallback
+  - `agent/graph.py`: LangGraph state machine with git checkpoints and rollback on regression
+  - `eval/baseline.py`, `eval/bench.py`: naive-agent baseline and claimed-vs-proven metrics
+  - `api/`: FastAPI + SSE, SQLAlchemy (SQLite/Postgres), Redis worker
+- `benchmarks/fixtures/`: 13 broken repos, each with `repodoctor.expect.json`
+- `frontend/`: React + TypeScript dashboard (Vite, proxies /api to :8000)
+
+## Commands
+```
+cd backend
+pip install -e ".[dev]"
+python -m pytest -q -m "not e2e"     # fast unit tests
+python -m pytest -q -m e2e           # end-to-end agent runs (needs PyPI access)
+ruff check repodoctor tests
+repodoctor fix <fixture|git-url> --sandbox local
+repodoctor bench --workers 3
+repodoctor serve                      # then: cd ../frontend && npm run dev
+```
+
+## Status
+- Benchmark (reproduced identically on Linux and Windows): verified runnable 92% vs 23% for the
+  naive baseline, false claims 0% vs 77%. Only `logic_bug` (a real code defect) stays unresolved, by design.
+- Developed on Linux; Windows-native local sandbox works (developer runs on Windows / Python 3.14).
+  Docker sandbox mode is written but has not been run yet.
+- The LLM fallback has only been tested with a scripted fake client.
+
+## Conventions
+- Never let repairs edit tests, conftest or CI. That is a core design principle.
+- Keep paths POSIX-style (`as_posix()`); quote shell args with `sandbox.quote()` (Windows uses cmd.exe).
+- Read and write files with `encoding="utf-8"`.
+
+## Next ideas
+- `repodoctor bench --repos repos.txt`: evaluate on real GitHub URLs
+- Database sidecar containers from docker-compose for the Postgres/MySQL rung
+- Exercise Docker sandbox mode end to end
