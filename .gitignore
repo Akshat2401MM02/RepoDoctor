@@ -7,5 +7,7 @@ runs/
 node_modules/
 frontend/dist/
 .env
+# Fixtures are deliberately broken repos; some of their .env files are part of the breakage.
+!benchmarks/fixtures/**/.env
 .pytest_cache/
 .ruff_cache/

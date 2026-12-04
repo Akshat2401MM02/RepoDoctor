@@ -54,9 +54,13 @@ class Sandbox(ABC):
     history: list[CommandResult] = field(default_factory=list)
     kind: str = "abstract"
 
-    # The repo's own .env (if any) is injected the way docker-compose `env_file` would.
+    # The repo's own .env (if any) is injected the way docker-compose `env_file` would. Projects that
+    # derive their version from git tags also get a pretend version, since workspaces carry no history.
     def runtime_env(self, extra: dict[str, str] | None = None) -> dict[str, str]:
-        env = load_dotenv(self.workspace / ".env")
+        from ..analysis.manifests import vcs_version_env
+
+        env = vcs_version_env(self.workspace)
+        env.update(load_dotenv(self.workspace / ".env"))
         env.update(extra or {})
         return env
 
@@ -88,6 +92,16 @@ class Sandbox(ABC):
 
     def describe(self) -> str:
         return self.kind
+
+    def interpreter_version(self) -> str | None:
+        """"X.Y" of the Python the sandbox actually runs, or None if it cannot be determined."""
+        res = self._exec('python -c "import sys; print(sys.version_info[0], sys.version_info[1])"', 60, {})
+        parts = res.stdout.split()
+        return ".".join(parts[:2]) if res.ok and len(parts) >= 2 else None
+
+    def can_switch_python(self, version: str) -> bool:
+        """Whether switch_python(version) can succeed (sandboxes without switching say no)."""
+        return False
 
     def quote(self, arg: str) -> str:
         """Quote one argument for the sandbox's shell (POSIX sh unless overridden)."""

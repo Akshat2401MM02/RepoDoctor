@@ -52,7 +52,7 @@ The agent is a **LangGraph** state machine ([`agent/graph.py`](backend/repodocto
 | Component | What it does |
 |---|---|
 | **Repository intelligence** (`analysis/`) | Uses the Python AST, not regex, to find imports, `os.environ` reads (and whether they have defaults), app objects, entrypoints, `__tablename__`s and tests. Builds a module **dependency graph**. Maps import names to PyPI distributions (`yaml → PyYAML`). Detects SQL, Alembic or script-based migrations, deploy files and the frontend's API URLs. |
-| **Sandbox** (`sandbox/`) | Docker runs one container per run with `--cap-drop ALL`, `no-new-privileges`, memory, CPU and PID limits, and no host secrets. It can **switch the Python interpreter** when the repo pins one. The local virtualenv mode is for development and CI. |
+| **Sandbox** (`sandbox/`) | Docker runs one container per run with `--cap-drop ALL`, `no-new-privileges`, memory, CPU and PID limits, and no host secrets. It can **switch the Python interpreter** when the repo pins one, or when a pinned package predates the current Python. The local virtualenv mode is for development and CI; it switches between the Pythons installed on the machine (`pythonX.Y` on PATH, or the `py` launcher on Windows). |
 | **Diagnosis** (`diagnosis/`) | Ordered, deterministic rules turn logs into typed failures (`dependency_conflict`, `missing_env_var`, `db_schema_missing`, …), each carrying the log excerpt that triggered it. |
 | **Repair** (`repair/`) | Every fix is a *declarative* action that gets policy-checked before it runs. **Tests, conftest and CI files are protected.** Commands go through an allowlist and paths can't escape the workspace. Actions are fingerprinted so the agent never retries an identical fix. Each iteration is a git checkpoint, and **any fix that lowers the proven level is rolled back automatically**. |
 | **LLM planner** (`repair/llm.py`) | Only called for failures no rule can explain. It returns strict JSON actions and never touches files directly. If policy rejects a proposal, the rejection goes back to the model for one retry. Works with Anthropic or OpenAI-compatible APIs. |
@@ -95,7 +95,7 @@ Setting `ANTHROPIC_API_KEY` (or `OPENAI_API_KEY` with `REPODOCTOR_LLM_PROVIDER=o
 
 ```bash
 cd backend
-pytest -m "not e2e"   # 35 unit tests: analysis, classifier, rules, policy, API (<1 s)
+pytest -m "not e2e"   # 74 unit tests: analysis, classifier, rules, policy, API, real-repo layouts (~15 s)
 pytest -m e2e         # 4 end-to-end agent runs, including a scripted LLM that first tries to cheat
 ```
 
@@ -121,7 +121,7 @@ frontend/              React + TypeScript dashboard (Vite)
 
 - Python and Node are supported. Go, Rust and Java would need new manifest parsers and ladder probes.
 - The Postgres and MySQL rung checks reachability and schema, but doesn't provision database containers yet (the next step is sidecar services from `docker-compose.yml`).
-- The headline benchmark is synthetic but controlled. `repodoctor bench --repos FILE` runs both agents on real GitHub repositories (see below); the next step is to compare those results with published environment-setup benchmarks such as ResearchEnvBench (IJCAI 2026).
+- The headline benchmark is synthetic but controlled. `repodoctor bench --repos FILE` runs both agents on real GitHub repositories (see below), so far on a sample of three; the next step is a larger sample and a comparison with published environment-setup benchmarks such as ResearchEnvBench (IJCAI 2026).
 
 ### Benchmarking real repositories
 
@@ -130,6 +130,16 @@ repodoctor bench --repos repos.txt --workers 4
 ```
 
 `repos.txt` lists one repository per line as `<url> [ref]`. The ref is an optional tag, branch or full commit SHA; `owner/repo` and `.../tree/<ref>` URLs also work, and `#` starts a comment ([example](benchmarks/repos.example.txt)). Each repository is fetched once and pinned to a commit, and both agents start from that identical snapshot. The resolved commit is recorded so the run can be reproduced. If a repository can't be fetched or an agent crashes on it, that shows up as an error row and the other repositories still run. Results go to `benchmarks/results/real/` (change this with `--out`), so they never overwrite the fixture results. These are untrusted repositories, and the local sandbox runs their install scripts and tests directly on your machine, so prefer `--sandbox docker` for isolation. Note that the Docker sandbox has not yet been run end to end.
+
+First results, on the three pinned repositories in [`repos.example.txt`](benchmarks/repos.example.txt) (local sandbox, Python 3.13; [full results](benchmarks/results/real/latest.md)):
+
+| Repository | Naive agent | RepoDoctor |
+|---|---|---|
+| pallets/itsdangerous 2.2.0 | claimed success, **not runnable** (pinned `freezegun` 1.4.0 crashes on Python 3.13) | ✅ verified, by switching to Python 3.12; no file changes |
+| pallets/markupsafe 3.0.2 | ✅ verified | ✅ verified, no file changes |
+| python-humanize/humanize 4.11.0 | ✅ verified | ✅ verified, no file changes |
+
+The first run verified none of them. The cause was RepoDoctor itself (it installed every requirements lock at once, couldn't build projects whose version comes from git tags, and mistook the repos' own test modules, type-checking-only imports and `setup.py` for runtime dependencies), and all of these are fixed.
 
 ---
 
@@ -140,6 +150,6 @@ repodoctor bench --repos repos.txt --workers 4
 - Built an autonomous LLM agent (LangGraph state machine) that diagnoses and repairs broken repositories in Docker sandboxes: dependency conflicts, missing packages, env vars, DB migrations, Python version drift and Docker/config errors.
 - Designed a 6-rung verification ladder (install → import → start → database → tests → deploy) with clean-room re-verification from the generated patch. On a 13-repo benchmark this cut **false "it works" claims from 77% to 0%** and raised **verified-runnable repos from 23% to 92%** compared with a naive agent baseline.
 - Built AST-based repository analysis (import→package resolution, env-var and migration detection, module dependency graph) and a deterministic failure classifier with a policy-guarded LLM fallback (protected tests, command allowlist, git-checkpoint rollback on regression).
-- Shipped a FastAPI + SSE backend with a Redis worker queue and PostgreSQL, a React/TypeScript dashboard with a live ladder, diff viewer and dependency graph, plus 39 pytest tests and GitHub Actions CI.
+- Shipped a FastAPI + SSE backend with a Redis worker queue and PostgreSQL, a React/TypeScript dashboard with a live ladder, diff viewer and dependency graph, plus 78 pytest tests and GitHub Actions CI.
 
 **Interview talking points:** why `pip install` succeeding isn't proof · reward hacking (an agent editing tests to go green) and how the policy and test-count guard stop it · why verification must happen in a clean room · rules-first versus LLM-first cost and reproducibility trade-offs · rollback on regression.

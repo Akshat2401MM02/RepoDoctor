@@ -64,8 +64,9 @@ def _noop(event: str, data: dict[str, Any]) -> None:
 class RepoDoctorAgent:
     def __init__(self, repo: str, run_id: str | None = None, sandbox_mode: str | None = None,
                  max_iterations: int | None = None, use_llm: bool = True, emit: Emit | None = None,
-                 llm_planner: LLMPlanner | None = None, runs_dir: Path | None = None):
+                 llm_planner: LLMPlanner | None = None, runs_dir: Path | None = None, label: str | None = None):
         self.repo = repo
+        self.label = label or repo  # what reports show: e.g. the GitHub URL when `repo` is a local checkout
         self.run_id = run_id or new_run_id()
         self.sandbox_mode = sandbox_mode
         self.max_iterations = max_iterations or settings.max_iterations
@@ -80,7 +81,7 @@ class RepoDoctorAgent:
 
     # ================================================================ nodes
     def analyze(self, state: AgentState) -> AgentState:
-        self.emit("phase", {"phase": "analyze", "message": f"Acquiring {self.repo}"})
+        self.emit("phase", {"phase": "analyze", "message": f"Acquiring {self.label}"})
         self.ws = acquire(self.repo, self.run_id, self.runs_dir)
         self.base_commit = snapshot(self.ws)
         self.profile = scan_repository(self.ws)
@@ -102,7 +103,7 @@ class RepoDoctorAgent:
         res = self.sandbox.setup()
         if not res.ok:
             raise RuntimeError(f"sandbox setup failed: {res.tail(20)}")
-        self.report = Report(run_id=self.run_id, repo=self.repo, sandbox=self.sandbox.describe(),
+        self.report = Report(run_id=self.run_id, repo=self.label, sandbox=self.sandbox.describe(),
                              profile=self.profile.model_copy(deep=True))  # snapshot before repairs mutate it
         self.executor = Executor(self.sandbox)
         self.rules = RuleEngine(self.sandbox, self.profile)
@@ -233,6 +234,7 @@ class RepoDoctorAgent:
             r.stop_reason += "; clean-room rebuild did not reproduce the working-sandbox result"
         r.patch, r.changed_files = diff(self.ws, self.base_commit)
         r.setup_commands = self._runbook()
+        r.sandbox = self.sandbox.describe()  # after any interpreter switch, so the header matches the runbook
         if not ladder.all_green:
             final_diags: list[Diagnosis] = []
             for c in ladder.checks:
@@ -316,6 +318,10 @@ class RepoDoctorAgent:
         install = self.ladder.install_command()
         if (self.ws / ".env.example").exists():
             cmds.append("cp .env.example .env  # review values, replace placeholders")
+        from ..analysis.manifests import vcs_version_env
+
+        for key, value in vcs_version_env(self.ws).items():
+            cmds.append(f"export {key}={value}  # version comes from git tags, which a copy without history lacks")
         if install:
             cmds.append(install.replace(".repodoctor/pyproject-deps.txt", "<pyproject dependencies>"))
         assert self.report
