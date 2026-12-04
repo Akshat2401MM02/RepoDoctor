@@ -1,0 +1,10 @@
+# Real repositories for `repodoctor bench --repos ../benchmarks/repos.example.txt`
+#
+# One repository per line: <url> [ref]
+#   ref      optional tag, branch or full commit SHA (default: the remote's HEAD).
+#            Pin a tag or SHA so results stay reproducible; the resolved commit is recorded either way.
+#   owner/repo is shorthand for https://github.com/owner/repo, and a /tree/<ref> URL works too.
+
+https://github.com/pallets/itsdangerous      2.2.0
+https://github.com/pallets/markupsafe        3.0.2
+https://github.com/python-humanize/humanize  4.11.0
