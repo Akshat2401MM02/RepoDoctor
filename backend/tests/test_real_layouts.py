@@ -205,3 +205,18 @@ def test_local_sandbox_switches_interpreter(tmp_path):
         room.teardown()
     finally:
         sb.teardown()
+
+
+def test_docker_sandbox_mounts_host_ca_bundle(tmp_path, monkeypatch):
+    from repodoctor.sandbox import docker_sandbox as ds
+
+    for var in ds.CA_ENV_VARS:
+        monkeypatch.delenv(var, raising=False)
+    assert ds.ca_args() == []
+    monkeypatch.setenv("PIP_CERT", str(tmp_path / "missing.crt"))   # configured but absent: ignored
+    assert ds.ca_args() == []
+    ca = write(tmp_path, {"ca.crt": "-----BEGIN CERTIFICATE-----\n"}) / "ca.crt"
+    monkeypatch.setenv("SSL_CERT_FILE", str(ca))
+    args = ds.ca_args()
+    assert args[:2] == ["-v", f"{ca}:{ds.CONTAINER_CA}:ro"]
+    assert f"PIP_CERT={ds.CONTAINER_CA}" in args and not any("PROXY" in a.upper() for a in args)

@@ -3,6 +3,7 @@ dropped capabilities and no access to host secrets. The workspace is bind
 mounted so RepoDoctor can diff the result on the host."""
 from __future__ import annotations
 
+import os
 import re
 import shlex
 import shutil
@@ -34,6 +35,34 @@ def resolve_python_image(requested: str | None, node: bool = False) -> str:
             except Exception:
                 pass
     return f"nikolaik/python-nodejs:python{version}-nodejs20-slim" if node else f"python:{version}-slim"
+
+
+CA_ENV_VARS = ("REPODOCTOR_CA_BUNDLE", "PIP_CERT", "REQUESTS_CA_BUNDLE", "SSL_CERT_FILE")
+CONTAINER_CA = "/etc/repodoctor/ca-bundle.crt"
+
+
+def host_ca_bundle() -> str | None:
+    """The CA bundle the host trusts for HTTPS, if one is configured (corporate / TLS-inspecting proxies)."""
+    for var in CA_ENV_VARS:
+        path = os.environ.get(var)
+        if path and os.path.isfile(path):
+            return path
+    return None
+
+
+def ca_args() -> list[str]:
+    """Mount the host's CA bundle read-only so pip/npm in the container trust the same proxy CA.
+
+    Certificates are public, so this does not break the no-host-secrets rule. Proxy URLs are deliberately
+    not forwarded: they can carry credentials, and untrusted repository code runs in the container.
+    """
+    ca = host_ca_bundle()
+    if not ca:
+        return []
+    args = ["-v", f"{ca}:{CONTAINER_CA}:ro"]
+    for var in ("PIP_CERT", "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS"):
+        args += ["-e", f"{var}={CONTAINER_CA}"]
+    return args
 
 
 def docker_available() -> bool:
@@ -71,6 +100,7 @@ class DockerSandbox(Sandbox):
             "--network", settings.docker_network,
             "-v", f"{self.workspace}:/workspace", "-w", "/workspace",
             "-e", "PIP_DISABLE_PIP_VERSION_CHECK=1", "-e", "PYTHONDONTWRITEBYTECODE=1",
+            *ca_args(),
             self.image, "sleep", "infinity",
         ]
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600)

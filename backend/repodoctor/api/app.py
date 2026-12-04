@@ -7,6 +7,7 @@ import os
 import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Literal
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -157,8 +158,10 @@ def start_benchmark(use_llm: bool = False) -> dict:
 
 
 @app.get("/api/benchmarks/latest")
-def latest_benchmark() -> dict:
-    path = BENCHMARK_FIXTURES.parent / "results" / "latest.json"
+def latest_benchmark(kind: Literal["fixtures", "real"] = "fixtures") -> dict:
+    """Latest fixture benchmark, or with kind=real the latest `repodoctor bench --repos` results."""
+    results = BENCHMARK_FIXTURES.parent / "results"
+    path = (results / "real" if kind == "real" else results) / "latest.json"
     data = json.loads(path.read_text(encoding="utf-8", errors="replace")) if path.exists() else None
     return {"running": _bench_state["running"], "progress": _bench_state.get("progress", []), "result": data}
 
