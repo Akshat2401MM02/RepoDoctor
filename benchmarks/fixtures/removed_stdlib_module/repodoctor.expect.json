@@ -1,0 +1,5 @@
+{
+  "category": "Python version mismatch",
+  "fixable_without_llm": true,
+  "description": "Targets Python 3.10 and imports distutils, which was removed in Python 3.12."
+}

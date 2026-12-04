@@ -1,0 +1,5 @@
+{
+  "category": "Broken Docker configuration",
+  "fixable_without_llm": true,
+  "description": "Dockerfile copies a requirements.txt that moved to requirements/base.txt and starts a file that no longer exists."
+}

@@ -1,0 +1,5 @@
+{
+  "category": "Incorrect environment variables",
+  "fixable_without_llm": true,
+  "description": "config.py reads APP_SECRET_KEY and CACHE_TTL_SECONDS with no defaults and no .env.example."
+}

@@ -1,0 +1,5 @@
+{
+  "category": "Missing dependencies (Node)",
+  "fixable_without_llm": true,
+  "description": "index.js requires lodash, which package.json never declares."
+}

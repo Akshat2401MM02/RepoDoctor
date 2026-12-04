@@ -1,0 +1,5 @@
+{
+  "category": "control",
+  "fixable_without_llm": true,
+  "description": "Already-working repo. RepoDoctor must verify it without changing anything."
+}

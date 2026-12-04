@@ -1,0 +1,51 @@
+# Full stack: API + worker + PostgreSQL + Redis, running repairs in Docker sandboxes.
+#
+# Sandboxes are *sibling* containers started through the host Docker socket, and
+# they bind-mount the run workspace. The runs directory is therefore mounted at the
+# SAME absolute path in the API/worker containers and on the host.
+x-app: &app
+  build: .
+  environment:
+    DATABASE_URL: postgresql+psycopg://repodoctor:repodoctor@postgres:5432/repodoctor
+    REDIS_URL: redis://redis:6379/0
+    REPODOCTOR_SANDBOX: docker
+    REPODOCTOR_RUNS_DIR: /tmp/repodoctor-runs
+    REPODOCTOR_USE_LLM: ${REPODOCTOR_USE_LLM:-1}
+    REPODOCTOR_LLM_PROVIDER: ${REPODOCTOR_LLM_PROVIDER:-anthropic}
+    REPODOCTOR_LLM_MODEL: ${REPODOCTOR_LLM_MODEL:-claude-sonnet-5-5}
+    ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+    OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+  volumes:
+    - /var/run/docker.sock:/var/run/docker.sock
+    - /tmp/repodoctor-runs:/tmp/repodoctor-runs
+  depends_on:
+    postgres: { condition: service_healthy }
+    redis: { condition: service_started }
+
+services:
+  api:
+    <<: *app
+    ports: ["8000:8000"]
+
+  worker:
+    <<: *app
+    command: ["python", "-m", "repodoctor.api.worker"]
+    deploy: { replicas: 2 }
+
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: repodoctor
+      POSTGRES_PASSWORD: repodoctor
+      POSTGRES_DB: repodoctor
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U repodoctor"]
+      interval: 3s
+      retries: 20
+
+  redis:
+    image: redis:7-alpine
+
+volumes:
+  pgdata:

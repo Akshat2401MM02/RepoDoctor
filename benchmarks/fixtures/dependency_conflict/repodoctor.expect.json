@@ -1,0 +1,5 @@
+{
+  "category": "Incompatible package versions",
+  "fixable_without_llm": true,
+  "description": "six==1.4.1 is pinned, but python-dateutil requires six>=1.5: the resolver cannot satisfy both."
+}

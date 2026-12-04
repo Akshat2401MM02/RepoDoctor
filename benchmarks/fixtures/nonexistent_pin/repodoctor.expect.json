@@ -1,0 +1,5 @@
+{
+  "category": "Incompatible package versions",
+  "fixable_without_llm": true,
+  "description": "requirements.txt pins tabulate==0.99.0, a version that was never released."
+}

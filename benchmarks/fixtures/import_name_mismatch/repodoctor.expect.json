@@ -1,0 +1,5 @@
+{
+  "category": "Missing dependencies (import \u2260 package name)",
+  "fixable_without_llm": true,
+  "description": "Imports yaml and dateutil, which ship as PyYAML and python-dateutil. `pip install yaml` does not exist."
+}

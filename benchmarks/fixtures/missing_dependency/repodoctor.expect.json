@@ -1,0 +1,5 @@
+{
+  "category": "Missing dependencies",
+  "fixable_without_llm": true,
+  "description": "Code imports tabulate but requirements.txt never declares it."
+}

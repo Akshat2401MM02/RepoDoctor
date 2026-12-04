@@ -1,0 +1,5 @@
+{
+  "category": "Genuine code defect (control: not an environment problem)",
+  "fixable_without_llm": false,
+  "description": "Environment is fine; a test fails because of an off-by-one in business logic. Rules must NOT 'fix' this by touching tests; it should be reported as unresolved (or fixed by the LLM planner)."
+}

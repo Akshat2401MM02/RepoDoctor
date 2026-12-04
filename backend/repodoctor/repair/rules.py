@@ -1,0 +1,326 @@
+"""Deterministic repair strategies, one per failure kind.
+
+Rules are tried before the LLM: they are free, fast, reproducible and cover the
+long tail of "it doesn't run on my machine" problems. Each returns a
+declarative `RepairAction` (or None when the rule does not apply).
+"""
+from __future__ import annotations
+
+import re
+import secrets
+from pathlib import Path
+
+from packaging.version import InvalidVersion, Version
+
+from ..analysis.import_map import normalize, package_for_import
+from ..analysis.manifests import parse_requirement, requirements_files
+from ..models import Diagnosis, FailureKind, RepairAction, RepoProfile
+from ..sandbox.base import Sandbox, load_dotenv
+
+SHIMS = {"distutils": "setuptools", "imghdr": "standard-imghdr", "telnetlib": "standard-telnetlib",
+         "cgi": "legacy-cgi", "pipes": "standard-pipes", "asynchat": "pyasyncore", "asyncore": "pyasyncore",
+         "smtpd": "aiosmtpd"}
+
+
+def _primary_manifest(ws: Path) -> str:
+    reqs = requirements_files(ws)
+    main = next((r for r in reqs if r.name == "requirements.txt"), None)
+    if main:
+        return main.relative_to(ws).as_posix()
+    if (ws / "pyproject.toml").exists() and re.search(r"^dependencies\s*=", (ws / "pyproject.toml").read_text(encoding="utf-8", errors="replace"), re.M):
+        return "pyproject.toml"
+    prod = [r for r in reqs if not re.search(r"dev|test|lint|doc", r.name)]
+    if prod:
+        return prod[0].relative_to(ws).as_posix()
+    return "requirements.txt"
+
+
+def _manifest_declaring(ws: Path, package: str) -> str | None:
+    candidates = [*requirements_files(ws)] + ([ws / "pyproject.toml"] if (ws / "pyproject.toml").exists() else [])
+    for path in candidates:
+        for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            text = raw.strip().strip('",')
+            parsed = parse_requirement(text)
+            if parsed and normalize(parsed[0]) == normalize(package):
+                return path.relative_to(ws).as_posix()
+    return None
+
+
+def _latest_stable(versions: list[str]) -> str | None:
+    good = []
+    for v in versions:
+        try:
+            pv = Version(v)
+        except InvalidVersion:
+            continue
+        if not pv.is_prerelease and not pv.is_devrelease:
+            good.append(pv)
+    return str(max(good)) if good else None
+
+
+def infer_env_value(name: str, profile: RepoProfile, example: bool = False) -> tuple[str, bool]:
+    """Returns (value, needs_real_value)."""
+    n = name.upper()
+    if re.search(r"(DATABASE|DB)_?(URL|URI)", n):
+        drivers = set(profile.database.drivers)
+        if drivers & {"sqlite", "sqlalchemy", "peewee", "databases"} or not drivers:
+            return "sqlite:///./app.db", False
+        if "postgres" in drivers:
+            return "postgresql://postgres:postgres@localhost:5432/app", False
+        if "mysql" in drivers:
+            return "mysql://root:root@localhost:3306/app", False
+        if "mongodb" in drivers:
+            return "mongodb://localhost:27017/app", False
+    if re.search(r"(DATABASE|DB)_?PATH", n):
+        return "./app.db", False
+    if "REDIS" in n:
+        return "redis://localhost:6379/0", False
+    if re.search(r"(OPENAI|ANTHROPIC|STRIPE|AWS|GITHUB|SENDGRID|TWILIO|GOOGLE|SLACK).*(KEY|TOKEN|SECRET)", n):
+        return "replace-me", True
+    if re.search(r"SECRET|PASSWORD|SALT|TOKEN|_KEY$", n):
+        return ("change-me" if example else secrets.token_hex(24)), False
+    if re.search(r"(SECONDS|_TTL|TIMEOUT|LIMIT|_SIZE|_COUNT|WORKERS|RETRIES|INTERVAL)$", n) or n.startswith("MAX_"):
+        return "60", False
+    if n.endswith("PORT"):
+        return "8000", False
+    if n.endswith("HOST"):
+        return "127.0.0.1", False
+    if n in ("DEBUG", "TESTING") or n.endswith("_DEBUG"):
+        return "false", False
+    if n in ("ENV", "ENVIRONMENT", "APP_ENV", "FLASK_ENV", "NODE_ENV", "STAGE"):
+        return "development", False
+    if "LOG_LEVEL" in n:
+        return "INFO", False
+    if n.endswith(("_URL", "_URI", "_ENDPOINT")):
+        return "http://localhost:8000", True
+    if n.endswith(("_DIR", "_PATH")):
+        return "./data", False
+    return "changeme", True
+
+
+class RuleEngine:
+    def __init__(self, sandbox: Sandbox, profile: RepoProfile):
+        self.sb = sandbox
+        self.ws = sandbox.workspace
+        self.profile = profile
+
+    def plan(self, diagnoses: list[Diagnosis]) -> tuple[list[RepairAction], list[Diagnosis]]:
+        actions, unhandled = [], []
+        env_batch: list[Diagnosis] = []
+        for d in diagnoses:
+            if d.kind == FailureKind.MISSING_ENV_VAR:
+                env_batch.append(d)
+                continue
+            fn = getattr(self, f"fix_{d.kind.value}", None)
+            action = fn(d) if fn else None
+            if action:
+                action.diagnosis = d.key
+                actions.append(action)
+            else:
+                unhandled.append(d)
+        if env_batch:
+            action = self.fix_env_vars(env_batch)
+            if action:
+                actions.append(action)
+            else:
+                unhandled.extend(env_batch)
+        # de-duplicate identical actions (two diagnoses -> same fix)
+        uniq: dict[str, RepairAction] = {}
+        for a in actions:
+            uniq.setdefault(a.fingerprint, a)
+        return list(uniq.values()), unhandled
+
+    # ------------------------------------------------------------ dependencies
+    def fix_missing_module(self, d: Diagnosis) -> RepairAction | None:
+        pkg = d.data.get("package") or package_for_import(d.subject or "")
+        if not pkg:
+            return None
+        if _manifest_declaring(self.ws, pkg):
+            return None  # declared but still missing: install failed -> other rules handle it
+        manifest = _primary_manifest(self.ws)
+        mapped = "" if normalize(pkg) == normalize(d.subject or "") else f" (import name '{d.subject}' ships in the '{pkg}' distribution)"
+        return RepairAction(
+            kind="add_dependency", title=f"Declare missing dependency {pkg}",
+            rationale=f"`{d.subject}` is imported by the code but no manifest declares it{mapped}.",
+            file_edits=[{"op": "add_requirement", "path": manifest, "package": pkg}], confidence=0.9,
+        )
+
+    fix_undeclared_import = fix_missing_module
+
+    def fix_no_matching_version(self, d: Diagnosis) -> RepairAction | None:
+        pkg = d.subject
+        manifest = _manifest_declaring(self.ws, pkg)
+        if not manifest:
+            return None
+        latest = _latest_stable(d.data.get("available", []))
+        spec = f"=={latest}" if latest else None
+        why = f"the newest stable release is {latest}" if latest else "the index lists no usable releases for the pin"
+        return RepairAction(
+            kind="relax_pin", title=f"Repin {pkg}{d.data.get('spec') or ''} → {pkg}{spec or ' (unpinned)'}",
+            rationale=f"No release of {pkg} matches '{d.data.get('spec')}'; {why}.",
+            file_edits=[{"op": "set_requirement", "path": manifest, "package": pkg, "spec": spec}], confidence=0.8,
+        )
+
+    def fix_dependency_conflict(self, d: Diagnosis) -> RepairAction | None:
+        pkg = d.subject
+        manifest = _manifest_declaring(self.ws, pkg)
+        if not manifest:
+            return None
+        required = (d.data.get("required") or "").strip()
+        spec = required if required and re.match(r"^[=<>!~]", required) else None
+        return RepairAction(
+            kind="resolve_conflict", title=f"Relax {pkg} pin to satisfy dependents ({spec or 'unpinned'})",
+            rationale=f"{d.message}. Using the constraint the dependent package declares keeps the resolver satisfiable.",
+            file_edits=[{"op": "set_requirement", "path": manifest, "package": pkg, "spec": spec}], confidence=0.8,
+        )
+
+    def fix_python_version(self, d: Diagnosis) -> RepairAction | None:
+        top = d.subject or ""
+        if top in SHIMS:
+            # Prefer the interpreter the repo asked for when the sandbox can switch to it.
+            requested = self.profile.python_requires
+            if self.sb.kind == "docker" and requested:
+                return RepairAction(
+                    kind="switch_python", title=f"Run on Python {requested} as the repo specifies",
+                    rationale=f"{d.message}; the repository pins Python {requested}.",
+                    sandbox_changes={"python": requested}, confidence=0.85)
+            pkg = SHIMS[top]
+            if _manifest_declaring(self.ws, pkg):
+                return None
+            return RepairAction(
+                kind="add_dependency", title=f"Add {pkg} to provide the removed '{top}' module",
+                rationale=f"{d.message}. `{pkg}` provides a compatible implementation on modern Python.",
+                file_edits=[{"op": "add_requirement", "path": _primary_manifest(self.ws), "package": pkg}], confidence=0.75)
+        if d.data.get("required") and self.sb.kind == "docker":
+            return RepairAction(
+                kind="switch_python", title=f"Switch interpreter to satisfy Python {d.data['required']}",
+                rationale=d.message, sandbox_changes={"python": d.data["required"]}, confidence=0.7)
+        return None
+
+    def fix_node_missing_module(self, d: Diagnosis) -> RepairAction | None:
+        name = d.subject
+        if not name or not re.fullmatch(r"[@\w./-]+", name):
+            return None
+        return RepairAction(
+            kind="add_node_dependency", title=f"Install and declare npm package {name}",
+            rationale=f"'{name}' is required by the source but not declared in package.json.",
+            commands=[f"npm install {name} --save --no-audit --no-fund"], confidence=0.85)
+
+    # ------------------------------------------------------------ environment
+    def fix_env_vars(self, diags: list[Diagnosis]) -> RepairAction | None:
+        current = load_dotenv(self.ws / ".env")
+        example_path = self.ws / ".env.example"
+        example = load_dotenv(example_path)
+        names = [d.subject for d in diags if d.subject]
+        # Fix every required-without-default variable at once instead of one per iteration.
+        names += [e.name for e in self.profile.env_vars if e.required and e.name not in names and e.language == "python"]
+        missing = [n for n in dict.fromkeys(names) if n not in current]
+        if not missing:
+            return None
+        env_lines, example_lines, placeholders = [], [], []
+        for n in missing:
+            val, needs_real = infer_env_value(n, self.profile)
+            ex_val = example.get(n) or infer_env_value(n, self.profile, example=True)[0]
+            env_lines.append(f"{n}={example.get(n) or val}")
+            if n not in example:
+                example_lines.append(f"{n}={ex_val}")
+            if needs_real and not example.get(n):
+                placeholders.append(n)
+        edits = []
+        if example_lines:
+            header = "" if example_path.exists() else "# Generated by RepoDoctor: required configuration\n"
+            edits.append({"op": "append", "path": ".env.example", "content": header + "\n".join(example_lines) + "\n"})
+        edits.append({"op": "append", "path": ".env", "content": "\n".join(env_lines) + "\n"})
+        note = f" Placeholders need real values: {', '.join(placeholders)}." if placeholders else ""
+        return RepairAction(
+            kind="configure_env", title=f"Provide {len(missing)} required environment variable(s)",
+            rationale=f"The code reads {', '.join(missing)} without a default and fails when unset. "
+                      f"Documented them in .env.example and created a local .env with safe development values.{note}",
+            file_edits=edits, setup_commands=["cp .env.example .env  # then fill in real secrets"],
+            confidence=0.85, sandbox_changes={})
+
+    # --------------------------------------------------------------- database
+    def fix_db_schema_missing(self, d: Diagnosis) -> RepairAction | None:
+        db = self.profile.database
+        if db.migration_tool == "alembic":
+            cmd, runbook = "alembic upgrade head", "alembic upgrade head"
+        elif db.migration_tool == "script" and db.migration_files:
+            cmd = runbook = f"python {db.migration_files[0]}"
+        elif db.migration_tool == "sql" and db.migration_files:
+            (self.ws / ".repodoctor").mkdir(exist_ok=True)
+            (self.ws / ".repodoctor" / "apply_sql.py").write_text(APPLY_SQL, encoding="utf-8")
+            files = " ".join(self.sb.quote(f) for f in db.migration_files)
+            default = db.default_url or "sqlite:///./app.db"
+            cmd = f"python .repodoctor/apply_sql.py {db.url_env or 'DATABASE_URL'} {default} {files}"
+            var = db.url_env or "DATABASE_URL"
+            runbook = f"for f in {files}; do sqlite3 \"$(echo ${{{var}:-{default}}} | sed 's|sqlite:///||')\" < $f; done"
+        else:
+            return None
+        return RepairAction(
+            kind="run_migrations", title=f"Apply database migrations ({db.migration_tool})",
+            rationale=f"{d.message}. The repository ships migrations that were never applied.",
+            commands=[cmd], setup_commands=[runbook], confidence=0.85)
+
+    def fix_db_unreachable(self, d: Diagnosis) -> RepairAction | None:
+        db = self.profile.database
+        if "sqlalchemy" not in db.drivers or not db.url_env:
+            return None
+        return RepairAction(
+            kind="db_dev_fallback", title="Use a local SQLite database for development",
+            rationale=f"{d.message} and none is provisioned in the sandbox. The app uses SQLAlchemy, so a SQLite URL "
+                      "is a working development fallback. Flagged as degraded: production still needs the real server.",
+            file_edits=[{"op": "append", "path": ".env", "content": f"{db.url_env}=sqlite:///./dev.db\n"}],
+            confidence=0.5)
+
+    # ------------------------------------------------------------ deploy/config
+    def fix_config_mismatch(self, d: Diagnosis) -> RepairAction | None:
+        p = d.data
+        if p.get("issue") != "port_mismatch":
+            return None
+        old, new = f":{p['found_port']}", f":{p['expected_port']}"
+        return RepairAction(
+            kind="align_config", title=f"Point frontend at backend port {p['expected_port']}",
+            rationale=p["message"] + ". Requests from the UI would fail with connection refused.",
+            file_edits=[{"op": "replace_in_line", "path": p["file"], "line": p["line"], "old": old, "new": new}],
+            confidence=0.85)
+
+    def fix_dockerfile_invalid(self, d: Diagnosis) -> RepairAction | None:
+        p = d.data
+        issue, ref, rel = p.get("issue"), p.get("ref", ""), p.get("file")
+        if issue == "copy_missing":
+            base = Path(ref).name
+            matches = [m for m in self.ws.rglob(base) if ".repodoctor" not in m.parts and ".git" not in m.parts]
+            if not matches and base.startswith("requirements"):
+                matches = requirements_files(self.ws)
+            if len(matches) != 1:
+                return None
+            new = matches[0].relative_to(self.ws).as_posix()
+            dest = p.get("dest", ".")
+            # Keep the in-image filename stable so later RUN steps that reference it still work.
+            keep = Path(ref).name if dest in (".", "./") else dest
+            return RepairAction(
+                kind="fix_dockerfile", title=f"Fix COPY source '{ref}' → '{new}'",
+                rationale=f"{p['message']}; the file lives at {new}, so `docker build` would fail.",
+                file_edits=[{"op": "replace_in_line", "path": rel, "line": p["line"],
+                             "old": f"{ref} {dest}", "new": f"{new} {keep}"}], confidence=0.8)
+        if issue == "cmd_missing":
+            entry = next((e for e in self.profile.entrypoints if e["file"].endswith(".py")), None)
+            if not entry:
+                return None
+            return RepairAction(
+                kind="fix_dockerfile", title=f"Fix container command '{ref}' → '{entry['file']}'",
+                rationale=f"{p['message']}; the detected entrypoint is {entry['file']}.",
+                file_edits=[{"op": "replace_in_line", "path": rel, "line": p["line"], "old": ref, "new": entry["file"]}], confidence=0.75)
+        return None
+
+
+APPLY_SQL = r'''
+import os, re, sqlite3, sys
+url = os.environ.get(sys.argv[1]) or sys.argv[2]
+path = re.sub(r"^sqlite(\+\w+)?:///", "", url)
+con = sqlite3.connect(path)
+for f in sys.argv[3:]:
+    con.executescript(open(f, encoding="utf-8").read())
+    print(f"applied {f}")
+con.commit()
+'''

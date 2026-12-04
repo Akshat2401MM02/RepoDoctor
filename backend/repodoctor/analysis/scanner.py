@@ -1,0 +1,474 @@
+"""Repository intelligence.
+
+Builds a `RepoProfile` purely from static analysis: no code from the target
+repository is executed here. Uses the Python AST (not regexes) for imports,
+environment variables, entrypoints and test discovery, and builds an internal
+module dependency graph that the dashboard renders.
+"""
+from __future__ import annotations
+
+import ast
+import re
+import sys
+from pathlib import Path
+
+from ..models import DatabaseInfo, EnvVar, GraphEdge, GraphNode, RepoProfile
+from .import_map import HARNESS_PROVIDED, REMOVED_STDLIB, normalize, package_for_import
+from .manifests import (
+    parse_package_json,
+    parse_pyproject,
+    parse_requirements,
+    parse_setup_py,
+    requirements_files,
+)
+
+SKIP_DIRS = {
+    ".git", "node_modules", ".venv", "venv", "env", "__pycache__", ".repodoctor", "dist",
+    "build", ".tox", ".mypy_cache", ".pytest_cache", "site-packages", ".idea", ".vscode",
+}
+STDLIB = set(sys.stdlib_module_names) | {"__future__"}
+DB_DRIVERS = {
+    "sqlite3": "sqlite", "sqlalchemy": "sqlalchemy", "sqlmodel": "sqlalchemy", "psycopg2": "postgres",
+    "psycopg": "postgres", "asyncpg": "postgres", "pymysql": "mysql", "MySQLdb": "mysql",
+    "pymongo": "mongodb", "motor": "mongodb", "peewee": "peewee", "databases": "databases",
+    "redis": "redis",
+}
+SERVER_HINTS = ("flask", "fastapi", "uvicorn", "django", "aiohttp", "http.server", "socketserver", "tornado", "starlette")
+NODE_BUILTINS = {
+    "assert", "buffer", "child_process", "cluster", "crypto", "dgram", "dns", "events", "fs", "http",
+    "http2", "https", "net", "os", "path", "perf_hooks", "process", "querystring", "readline",
+    "stream", "string_decoder", "timers", "tls", "tty", "url", "util", "v8", "vm", "worker_threads",
+    "zlib", "module", "test", "async_hooks", "inspector",
+}
+URL_RE = re.compile(r"https?://(?:localhost|127\.0\.0\.1|0\.0\.0\.0)(?::(\d{2,5}))?[^\s'\"`]*")
+CREATE_TABLE_RE = re.compile(r"CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?[`\"\[]?(\w+)", re.I)
+
+
+def iter_files(root: Path):
+    for path in sorted(root.rglob("*")):
+        rel = path.relative_to(root)
+        if any(part in SKIP_DIRS for part in rel.parts):
+            continue
+        if path.is_file():
+            yield path, rel
+
+
+def _is_test_file(rel: Path) -> bool:
+    name = rel.name
+    return (
+        "tests" in rel.parts or "test" in rel.parts
+        or name.startswith("test_") or name.endswith("_test.py") or name == "conftest.py"
+    )
+
+
+def _module_name(rel: Path, source_roots: list[Path]) -> str:
+    for src in source_roots:
+        try:
+            sub = rel.relative_to(src)
+            break
+        except ValueError:
+            continue
+    else:
+        sub = rel
+    parts = list(sub.with_suffix("").parts)
+    if parts and parts[-1] == "__init__":
+        parts = parts[:-1]
+    return ".".join(parts)
+
+
+class _PyVisitor(ast.NodeVisitor):
+    """Collects imports, env-var reads, side effects and app objects from one module."""
+
+    def __init__(self) -> None:
+        self.imports: list[tuple[str, int]] = []      # (module, relative level)
+        self.env: dict[str, dict] = {}
+        self.app_objects: list[tuple[str, str]] = []   # (var, framework)
+        self.has_main_guard = False
+        self.unguarded_calls = False
+        self.tablenames: list[str] = []
+        self.test_count = 0
+        self.ports: list[int] = []
+
+    # -- imports -------------------------------------------------------------
+    def visit_Import(self, node: ast.Import) -> None:
+        for alias in node.names:
+            self.imports.append((alias.name, 0))
+
+    def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
+        mod = node.module or ""
+        if node.level and not mod:
+            for alias in node.names:
+                self.imports.append((alias.name, node.level))
+        else:
+            self.imports.append((mod, node.level))
+            # `from pkg import sub` may import a submodule; the graph resolves the longest match.
+            for alias in node.names:
+                if alias.name != "*":
+                    self.imports.append((f"{mod}.{alias.name}", node.level))
+
+    # -- environment variables ------------------------------------------------
+    @staticmethod
+    def _is_environ(node: ast.AST) -> bool:
+        return (
+            (isinstance(node, ast.Attribute) and node.attr == "environ")
+            or (isinstance(node, ast.Name) and node.id == "environ")
+        )
+
+    def _record_env(self, name: str, default: ast.AST | None, has_default: bool) -> None:
+        value = None
+        if isinstance(default, ast.Constant) and default.value is not None:
+            value = str(default.value)
+        entry = self.env.setdefault(name, {"has_default": has_default, "default": value})
+        # A variable read without a default anywhere is required.
+        entry["has_default"] = entry["has_default"] and has_default
+        if value is not None and entry.get("default") is None:
+            entry["default"] = value
+
+    def visit_Subscript(self, node: ast.Subscript) -> None:
+        if self._is_environ(node.value) and isinstance(node.slice, ast.Constant) and isinstance(node.slice.value, str):
+            if isinstance(node.ctx, ast.Load):
+                self._record_env(node.slice.value, None, False)
+        self.generic_visit(node)
+
+    def visit_Call(self, node: ast.Call) -> None:
+        func = node.func
+        name = None
+        if isinstance(func, ast.Attribute):
+            if func.attr in ("get", "setdefault") and self._is_environ(func.value):
+                name = "get"
+            elif func.attr == "getenv":
+                name = "getenv"
+        elif isinstance(func, ast.Name) and func.id == "getenv":
+            name = "getenv"
+        if name and node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
+            default = node.args[1] if len(node.args) > 1 else next(
+                (k.value for k in node.keywords if k.arg in ("default", "value")), None)
+            has_default = default is not None and not (isinstance(default, ast.Constant) and default.value is None)
+            self._record_env(node.args[0].value, default, has_default)
+        for kw in node.keywords:
+            if kw.arg == "port" and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, int):
+                self.ports.append(kw.value.value)
+        self.generic_visit(node)
+
+    # -- misc ------------------------------------------------------------------
+    def visit_Assign(self, node: ast.Assign) -> None:
+        if isinstance(node.value, ast.Call):
+            fn = node.value.func
+            fname = fn.attr if isinstance(fn, ast.Attribute) else getattr(fn, "id", "")
+            if fname in ("FastAPI", "Flask", "Starlette", "Quart", "Sanic"):
+                for t in node.targets:
+                    if isinstance(t, ast.Name):
+                        self.app_objects.append((t.id, fname.lower()))
+        for t in node.targets:
+            if isinstance(t, ast.Name) and t.id == "__tablename__" and isinstance(node.value, ast.Constant):
+                self.tablenames.append(str(node.value.value))
+            if isinstance(t, ast.Name) and t.id.upper() == "PORT" and isinstance(node.value, ast.Constant) and isinstance(node.value.value, int):
+                self.ports.append(node.value.value)
+        self.generic_visit(node)
+
+    def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+        if node.name.startswith("test"):
+            self.test_count += 1
+        self.generic_visit(node)
+
+    visit_AsyncFunctionDef = visit_FunctionDef  # type: ignore[assignment]
+
+
+def _analyse_module(tree: ast.Module) -> _PyVisitor:
+    v = _PyVisitor()
+    v.visit(tree)
+    for stmt in tree.body:
+        if isinstance(stmt, ast.If):
+            test = stmt.test
+            if (isinstance(test, ast.Compare) and isinstance(test.left, ast.Name) and test.left.id == "__name__"):
+                v.has_main_guard = True
+        elif isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
+            v.unguarded_calls = True
+    return v
+
+
+def _python_requires(root: Path, pyproject_req: str | None) -> str | None:
+    pv = root / ".python-version"
+    if pv.exists():
+        return pv.read_text(encoding="utf-8", errors="replace").strip().splitlines()[0]
+    rt = root / "runtime.txt"
+    if rt.exists():
+        m = re.search(r"(\d+\.\d+(?:\.\d+)?)", rt.read_text(encoding="utf-8", errors="replace"))
+        if m:
+            return m.group(1)
+    return pyproject_req
+
+
+def scan_repository(root: Path) -> RepoProfile:
+    root = root.resolve()
+    profile = RepoProfile(name=root.name)
+
+    files = list(iter_files(root))
+    profile.file_count = len(files)
+
+    # ---------------------------------------------------------------- manifests
+    declared: dict[str, str] = {}
+    pyproject_req = None
+    for req in requirements_files(root):
+        profile.manifests.append(req.relative_to(root).as_posix())
+        declared.update(parse_requirements(req))
+    if (root / "pyproject.toml").exists():
+        profile.manifests.append("pyproject.toml")
+        deps, pyproject_req, _ = parse_pyproject(root / "pyproject.toml")
+        declared.update(deps)
+    if (root / "setup.py").exists():
+        profile.manifests.append("setup.py")
+        declared.update(parse_setup_py(root / "setup.py"))
+    if (root / "Pipfile").exists():
+        profile.manifests.append("Pipfile")
+
+    pkg_json = parse_package_json(root / "package.json") if (root / "package.json").exists() else {}
+    if pkg_json:
+        profile.manifests.append("package.json")
+        profile.ecosystems.append("node")
+        profile.node_engine = (pkg_json.get("engines") or {}).get("node")
+
+    py_files = [(p, r) for p, r in files if p.suffix == ".py"]
+    if py_files or any(m for m in profile.manifests if m != "package.json"):
+        profile.ecosystems.insert(0, "python")
+    profile.python_requires = _python_requires(root, pyproject_req)
+
+    # ---------------------------------------------------------- python modules
+    source_roots = [Path("src")] if (root / "src").is_dir() else []
+    local_top: set[str] = set()
+    for p, rel in py_files:
+        mod = _module_name(rel, source_roots)
+        if mod:
+            local_top.add(mod.split(".")[0])
+
+    module_info: dict[str, tuple[Path, _PyVisitor]] = {}
+    env: dict[str, dict] = {}
+    env_files: dict[str, set[str]] = {}
+    third_party: dict[str, set[str]] = {}
+    db_drivers: set[str] = set()
+    tablenames: list[str] = []
+    loc = 0
+
+    for p, rel in py_files:
+        text = p.read_text(encoding="utf-8", errors="replace")
+        loc += text.count("\n")
+        try:
+            tree = ast.parse(text, filename=rel.as_posix())
+        except SyntaxError as exc:
+            profile.warnings.append(f"SyntaxError in {rel}:{exc.lineno}: {exc.msg} (may need a different Python version)")
+            continue
+        v = _analyse_module(tree)
+        mod = _module_name(rel, source_roots)
+        module_info[mod] = (rel, v)
+        is_test = _is_test_file(rel)
+        if is_test:
+            profile.test_files.append(rel.as_posix())
+            profile.static_test_count += v.test_count
+        for name, meta in v.env.items():
+            cur = env.setdefault(name, {"has_default": True, "default": None})
+            cur["has_default"] = cur["has_default"] and meta["has_default"]
+            cur["default"] = cur["default"] or meta["default"]
+            env_files.setdefault(name, set()).add(rel.as_posix())
+        tablenames.extend(v.tablenames)
+        for imp, level in v.imports:
+            if level or not imp:
+                continue
+            top = imp.split(".")[0]
+            if top in DB_DRIVERS:
+                db_drivers.add(top)
+            if top in STDLIB or top in local_top:
+                continue
+            if top in HARNESS_PROVIDED and top != "setuptools":
+                continue
+            third_party.setdefault(top, set()).add(rel.as_posix())
+        # Removed-stdlib imports (e.g. distutils on 3.12+) need a shim package.
+        for imp, level in v.imports:
+            top = imp.split(".")[0] if imp else ""
+            if not level and top in REMOVED_STDLIB and sys.version_info >= tuple(int(x) for x in REMOVED_STDLIB[top].split(".")):
+                third_party.setdefault(top, set()).add(rel.as_posix())
+
+    profile.loc = loc
+    profile.local_modules = sorted(module_info)
+    profile.used_imports = sorted(third_party)
+
+    declared_norm = set(declared)
+    profile.declared_deps = declared
+    for imp in sorted(third_party):
+        pkg = package_for_import(imp)
+        if normalize(pkg) not in declared_norm and normalize(imp) not in declared_norm:
+            profile.undeclared_imports[imp] = pkg
+
+    # Modules safe to import in the IMPORT probe (no top-level side effects).
+    skip_names = {"setup", "conftest", "manage", "noxfile", "fabfile"}
+    for mod, (rel, v) in sorted(module_info.items()):
+        if _is_test_file(rel) or rel.name.removesuffix(".py") in skip_names:
+            continue
+        if rel.parts and rel.parts[0] in ("scripts", "migrations", "alembic", "docs", "examples"):
+            continue
+        if v.unguarded_calls and not v.app_objects:
+            continue
+        profile.importable_modules.append(mod)
+
+    if profile.test_files:
+        profile.test_framework = "pytest"
+
+    # ---------------------------------------------------------- env variables
+    documented: set[str] = set()
+    for example in (".env.example", ".env.sample", ".env.template", "example.env"):
+        ep = root / example
+        if ep.exists():
+            for line in ep.read_text(encoding="utf-8", errors="replace").splitlines():
+                m = re.match(r"\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=", line)
+                if m:
+                    documented.add(m.group(1))
+    js_env = re.compile(r"process\.env\.([A-Za-z_][A-Za-z0-9_]*)(\s*(?:\|\||\?\?))?")
+    for p, rel in files:
+        if p.suffix in (".js", ".mjs", ".cjs", ".ts") and "node_modules" not in rel.parts:
+            for m in js_env.finditer(p.read_text(encoding="utf-8", errors="replace")):
+                cur = env.setdefault(m.group(1), {"has_default": True, "default": None, "language": "node"})
+                cur["has_default"] = cur["has_default"] and bool(m.group(2))
+                env_files.setdefault(m.group(1), set()).add(rel.as_posix())
+    for name, meta in sorted(env.items()):
+        profile.env_vars.append(EnvVar(
+            name=name, files=sorted(env_files.get(name, [])), has_default=meta["has_default"],
+            default=meta.get("default"), required=not meta["has_default"], documented=name in documented,
+            language=meta.get("language", "python"),
+        ))
+
+    # --------------------------------------------------------------- database
+    db = DatabaseInfo()
+    url_var = next((e for e in profile.env_vars if re.search(r"(DATABASE|DB)_?(URL|URI|PATH)", e.name)), None)
+    if db_drivers - {"redis"} or url_var:
+        db.detected = True
+        db.drivers = sorted(DB_DRIVERS[d] for d in db_drivers if d != "redis")
+        if url_var:
+            db.url_env = url_var.name
+            db.default_url = url_var.default
+        if (root / "alembic.ini").exists():
+            db.migration_tool = "alembic"
+        sql_files = [rel for p, rel in files if p.suffix == ".sql" and (
+            "migrations" in rel.parts or "schema" in rel.name or "migrate" in rel.as_posix() or "db" in rel.parts)]
+        if sql_files and not db.migration_tool:
+            db.migration_tool = "sql"
+            db.migration_files = sorted(r.as_posix() for r in sql_files)
+        init_scripts = [rel for p, rel in py_files if re.search(r"(init_db|migrate|create_tables|setup_db)", rel.name)]
+        if init_scripts and not db.migration_tool:
+            db.migration_tool = "script"
+            db.migration_files = [r.as_posix() for r in init_scripts]
+        tables = set(tablenames)
+        for p, rel in files:
+            if p.suffix == ".sql":
+                tables.update(CREATE_TABLE_RE.findall(p.read_text(encoding="utf-8", errors="replace")))
+        db.expected_tables = sorted(tables)
+    profile.database = db
+
+    # ------------------------------------------------------------- entrypoints
+    candidates = ["main.py", "app.py", "server.py", "run.py", "wsgi.py", "asgi.py", "api.py"]
+    seen_entry: set[str] = set()
+    for mod, (rel, v) in sorted(module_info.items(), key=lambda kv: (kv[1][0].name not in candidates, len(kv[1][0].parts))):
+        if _is_test_file(rel) or rel.parts[0] in ("scripts", "migrations", "tests"):
+            continue
+        imports = {i for i, _ in v.imports}
+        is_server = any(i.split(".")[0] in SERVER_HINTS or i in SERVER_HINTS for i in imports)
+        port = (v.ports or [None])[0]
+        port_env = env.get("PORT", {}).get("default") if "PORT" in env and rel.as_posix() in env_files.get("PORT", ()) else None
+        if port_env and str(port_env).isdigit():
+            port = int(port_env)
+        global_port = str(env.get("PORT", {}).get("default") or "")
+        if port is None and is_server and global_port.isdigit():
+            port = int(global_port)  # PORT read in a settings module elsewhere
+        if v.has_main_guard and (rel.name in candidates or is_server) and len(rel.parts) <= 2:
+            entry = {"file": rel.as_posix(), "command": f"python {rel}", "kind": "server" if is_server else "script", "port": port}
+        elif v.app_objects and rel.name in candidates:
+            var, fw = v.app_objects[0]
+            if fw in ("fastapi", "starlette"):
+                entry = {"file": rel.as_posix(), "command": f"python -m uvicorn {mod}:{var} --host 127.0.0.1 --port 8765",
+                         "kind": "server", "port": 8765, "needs": "uvicorn"}
+            else:
+                entry = {"file": rel.as_posix(), "command": f"python -m flask --app {mod}:{var} run --port 8765",
+                         "kind": "server", "port": 8765}
+        else:
+            continue
+        if entry["file"] not in seen_entry:
+            seen_entry.add(entry["file"])
+            profile.entrypoints.append(entry)
+            if entry.get("port"):
+                profile.service_ports.setdefault("backend", entry["port"])
+    if pkg_json:
+        scripts = pkg_json.get("scripts") or {}
+        if "start" in scripts:
+            profile.entrypoints.append({"file": "package.json", "command": "npm start --silent", "kind": "node", "port": None})
+        elif pkg_json.get("main") and (root / pkg_json["main"]).exists():
+            profile.entrypoints.append({"file": pkg_json["main"], "command": f"node {pkg_json['main']}", "kind": "node", "port": None})
+        test_script = scripts.get("test", "")
+        if test_script and "no test specified" not in test_script:
+            profile.test_framework = profile.test_framework or "npm"
+
+    # Node imports / undeclared node deps
+    if pkg_json:
+        node_declared = set(pkg_json.get("dependencies") or {}) | set(pkg_json.get("devDependencies") or {})
+        req_re = re.compile(r"""(?:require\(\s*|from\s+|import\s+)['"]([^'"./][^'"]*)['"]""")
+        for p, rel in files:
+            if p.suffix in (".js", ".mjs", ".cjs", ".ts", ".jsx", ".tsx"):
+                for m in req_re.finditer(p.read_text(encoding="utf-8", errors="replace")):
+                    spec = m.group(1).removeprefix("node:")
+                    name = "/".join(spec.split("/")[:2]) if spec.startswith("@") else spec.split("/")[0]
+                    if name in NODE_BUILTINS:
+                        continue
+                    if name not in node_declared:
+                        profile.undeclared_imports[f"node:{name}"] = name
+                    if f"node:{name}" not in profile.used_imports:
+                        profile.used_imports.append(f"node:{name}")
+
+    # ------------------------------------------------------------ deploy files
+    for p, rel in files:
+        n = rel.name.lower()
+        if n.startswith("dockerfile") or n in ("docker-compose.yml", "docker-compose.yaml", "compose.yaml",
+                                               "compose.yml", "procfile", "fly.toml", "render.yaml", "app.json"):
+            profile.deploy_files.append(rel.as_posix())
+
+    # ------------------------------------------- cross-service configuration
+    refs = []
+    for p, rel in files:
+        in_frontend = any(part in ("frontend", "client", "web", "ui") for part in rel.parts[:-1])
+        is_cfg = rel.name.startswith(".env") or rel.name.startswith("vite.config") or "config" in rel.name
+        if in_frontend and is_cfg and p.stat().st_size < 200_000:
+            for lineno, line in enumerate(p.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+                for m in URL_RE.finditer(line):
+                    if m.group(1):
+                        refs.append({"file": rel.as_posix(), "line": lineno, "url": m.group(0), "port": int(m.group(1))})
+    if refs:
+        profile.service_ports["frontend_api_refs"] = refs
+
+    # ---------------------------------------------------------- module graph
+    nodes: dict[str, GraphNode] = {}
+    edges: set[tuple[str, str]] = set()
+    for mod, (rel, v) in module_info.items():
+        nodes[mod] = GraphNode(id=mod, kind="local", file=rel.as_posix())
+    for mod, (rel, v) in module_info.items():
+        pkg_parts = mod.split(".") if rel.name == "__init__.py" else mod.split(".")[:-1]
+        for imp, level in v.imports:
+            if level:
+                base = pkg_parts[: len(pkg_parts) - (level - 1)] if level > 1 else pkg_parts
+                target = ".".join([*base, imp]) if imp else ".".join(base)
+            else:
+                target = imp
+            resolved = None
+            probe = target
+            while probe:
+                if probe in nodes:
+                    resolved = probe
+                    break
+                probe = probe.rpartition(".")[0]
+            if resolved:
+                if resolved != mod:
+                    edges.add((mod, resolved))
+            elif not level and target:
+                top = target.split(".")[0]
+                if top in third_party:
+                    ext = f"pkg:{top}"
+                    nodes.setdefault(ext, GraphNode(id=ext, kind="external"))
+                    edges.add((mod, ext))
+    profile.graph_nodes = list(nodes.values())
+    profile.graph_edges = [GraphEdge(source=s, target=t) for s, t in sorted(edges)]
+    return profile

@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      benchmark:
+        description: "Run the full benchmark in Docker sandboxes"
+        type: boolean
+        default: false
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    defaults: { run: { working-directory: backend } }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - uses: actions/setup-node@v4
+        with: { node-version: "20" }
+      - run: pip install -e ".[dev]"
+      - run: ruff check repodoctor tests
+      - name: Unit tests
+        run: pytest -q -m "not e2e"
+      - name: End-to-end agent tests (local sandbox)
+        run: pytest -q -m e2e
+
+  frontend:
+    runs-on: ubuntu-latest
+    defaults: { run: { working-directory: frontend } }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: "20", cache: npm, cache-dependency-path: frontend/package-lock.json }
+      - run: npm ci
+      - run: npm run build
+
+  benchmark:
+    if: github.event_name == 'workflow_dispatch' && inputs.benchmark
+    needs: [backend]
+    runs-on: ubuntu-latest
+    defaults: { run: { working-directory: backend } }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: pip install -e .
+      - run: repodoctor bench --sandbox docker --workers 4
+      - uses: actions/upload-artifact@v4
+        with: { name: benchmark-results, path: benchmarks/results/ }
