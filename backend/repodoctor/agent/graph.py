@@ -234,6 +234,7 @@ class RepoDoctorAgent:
             r.stop_reason += "; clean-room rebuild did not reproduce the working-sandbox result"
         r.patch, r.changed_files = diff(self.ws, self.base_commit)
         r.setup_commands = self._runbook()
+        r.sandbox = self.sandbox.describe()  # after any interpreter switch, so the header matches the runbook
         if not ladder.all_green:
             final_diags: list[Diagnosis] = []
             for c in ladder.checks:

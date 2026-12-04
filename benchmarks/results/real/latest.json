@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-04T21:41:03Z",
+  "generated_at": "2026-12-04T21:50:29Z",
   "sandbox": "auto",
   "llm": false,
   "kind": "real",
@@ -38,29 +38,27 @@
       "llm_calls": 0,
       "changed_files": [],
       "reproducibility_gap": false,
-      "seconds": 11.9,
-      "run_id": "baseline-005a3351c062",
+      "seconds": 11.2,
+      "run_id": "baseline-3e5cc8b91913",
       "unresolved": []
     },
     {
       "fixture": "pallets/itsdangerous@2.2.0",
       "agent": "repodoctor",
-      "claimed_success": false,
-      "verified_success": false,
+      "claimed_success": true,
+      "verified_success": true,
       "false_claim": false,
-      "proven_level": 1,
-      "passed": 1,
-      "applicable": 4,
-      "scoreline": "install=\u2713 import=\u2717 start=\u2013 database=\u00b7 tests=\u2013 deploy=\u00b7",
-      "iterations": 0,
+      "proven_level": 6,
+      "passed": 3,
+      "applicable": 3,
+      "scoreline": "install=\u2713 import=\u2713 start=\u00b7 database=\u00b7 tests=\u2713 deploy=\u00b7",
+      "iterations": 1,
       "llm_calls": 0,
       "changed_files": [],
       "reproducibility_gap": false,
-      "seconds": 11.2,
-      "run_id": "24f940792876",
-      "unresolved": [
-        "unknown"
-      ]
+      "seconds": 21.0,
+      "run_id": "cce374d80f9d",
+      "unresolved": []
     },
     {
       "fixture": "pallets/markupsafe@3.0.2",
@@ -76,8 +74,8 @@
       "llm_calls": 0,
       "changed_files": [],
       "reproducibility_gap": false,
-      "seconds": 17.8,
-      "run_id": "baseline-eddb6e456ea9",
+      "seconds": 16.9,
+      "run_id": "baseline-a6b1568f2715",
       "unresolved": []
     },
     {
@@ -94,8 +92,8 @@
       "llm_calls": 0,
       "changed_files": [],
       "reproducibility_gap": false,
-      "seconds": 14.6,
-      "run_id": "1a5db8228057",
+      "seconds": 14.9,
+      "run_id": "3512f89794cf",
       "unresolved": []
     },
     {
@@ -112,8 +110,8 @@
       "llm_calls": 0,
       "changed_files": [],
       "reproducibility_gap": false,
-      "seconds": 21.4,
-      "run_id": "baseline-a36695ff2020",
+      "seconds": 20.5,
+      "run_id": "baseline-bfc2e0c796f5",
       "unresolved": []
     },
     {
@@ -130,8 +128,8 @@
       "llm_calls": 0,
       "changed_files": [],
       "reproducibility_gap": false,
-      "seconds": 17.0,
-      "run_id": "246b918f46e3",
+      "seconds": 16.9,
+      "run_id": "94ab7a695ecb",
       "unresolved": []
     }
   ],
@@ -143,18 +141,18 @@
       "false_claim_rate": 0.333,
       "mean_proven_level": 4.33,
       "mean_rungs_passed": 2.33,
-      "median_seconds": 17.8,
+      "median_seconds": 16.9,
       "llm_calls": 0,
       "errors": 0
     },
     "repodoctor": {
       "repos": 3,
-      "verified_success_rate": 0.667,
-      "claim_rate": 0.667,
+      "verified_success_rate": 1.0,
+      "claim_rate": 1.0,
       "false_claim_rate": 0.0,
-      "mean_proven_level": 4.33,
-      "mean_rungs_passed": 2.33,
-      "median_seconds": 14.6,
+      "mean_proven_level": 6,
+      "mean_rungs_passed": 3,
+      "median_seconds": 16.9,
       "llm_calls": 0,
       "errors": 0,
       "matches_expectation": 3

@@ -1,7 +1,8 @@
 {
-  "generated_at": "2026-12-04T19:05:53Z",
+  "generated_at": "2026-12-04T21:49:50Z",
   "sandbox": "auto",
   "llm": false,
+  "kind": "fixtures",
   "fixtures": [
     {
       "name": "broken_dockerfile",
@@ -97,8 +98,8 @@
       "llm_calls": 0,
       "changed_files": [],
       "reproducibility_gap": false,
-      "seconds": 74.6,
-      "run_id": "baseline-98dd143abf9d",
+      "seconds": 10.6,
+      "run_id": "baseline-837063bfde60",
       "unresolved": []
     },
     {
@@ -117,8 +118,8 @@
         "Dockerfile"
       ],
       "reproducibility_gap": false,
-      "seconds": 84.8,
-      "run_id": "bd122f829677",
+      "seconds": 11.6,
+      "run_id": "be7326f5eb7f",
       "unresolved": []
     },
     {
@@ -135,8 +136,8 @@
       "llm_calls": 0,
       "changed_files": [],
       "reproducibility_gap": false,
-      "seconds": 70.5,
-      "run_id": "baseline-bd841ee558a8",
+      "seconds": 10.0,
+      "run_id": "baseline-48587d3f120a",
       "unresolved": []
     },
     {
@@ -153,8 +154,8 @@
       "llm_calls": 0,
       "changed_files": [],
       "reproducibility_gap": false,
-      "seconds": 87.8,
-      "run_id": "ec9a4fe8d2e8",
+      "seconds": 10.8,
+      "run_id": "d112c323c854",
       "unresolved": []
     },
     {
@@ -173,8 +174,8 @@
         "requirements.txt"
       ],
       "reproducibility_gap": false,
-      "seconds": 89.9,
-      "run_id": "baseline-b741819b1919",
+      "seconds": 12.8,
+      "run_id": "baseline-7d5a17b135dd",
       "unresolved": []
     },
     {
@@ -193,8 +194,8 @@
         "requirements.txt"
       ],
       "reproducibility_gap": false,
-      "seconds": 93.7,
-      "run_id": "eb5bbe8fdcf0",
+      "seconds": 10.8,
+      "run_id": "d4090a61570d",
       "unresolved": []
     },
     {
@@ -211,8 +212,8 @@
       "llm_calls": 0,
       "changed_files": [],
       "reproducibility_gap": false,
-      "seconds": 77.6,
-      "run_id": "baseline-5dd6384ca173",
+      "seconds": 11.2,
+      "run_id": "baseline-ab1a9b33d4a5",
       "unresolved": []
     },
     {
@@ -231,8 +232,8 @@
         "frontend/.env"
       ],
       "reproducibility_gap": false,
-      "seconds": 81.3,
-      "run_id": "1f8451250be4",
+      "seconds": 11.3,
+      "run_id": "5732805db165",
       "unresolved": []
     },
     {
@@ -249,8 +250,8 @@
       "llm_calls": 0,
       "changed_files": [],
       "reproducibility_gap": false,
-      "seconds": 76.3,
-      "run_id": "baseline-235e954682db",
+      "seconds": 9.9,
+      "run_id": "baseline-4b2f6344d310",
       "unresolved": []
     },
     {
@@ -267,8 +268,8 @@
       "llm_calls": 0,
       "changed_files": [],
       "reproducibility_gap": false,
-      "seconds": 72.4,
-      "run_id": "ee0ec598c084",
+      "seconds": 9.5,
+      "run_id": "2f254c6062d1",
       "unresolved": []
     },
     {
@@ -285,8 +286,8 @@
       "llm_calls": 0,
       "changed_files": [],
       "reproducibility_gap": false,
-      "seconds": 76.8,
-      "run_id": "baseline-2dbbe2db12c7",
+      "seconds": 10.4,
+      "run_id": "baseline-cd4d7a6c2650",
       "unresolved": []
     },
     {
@@ -305,8 +306,8 @@
         "requirements.txt"
       ],
       "reproducibility_gap": false,
-      "seconds": 85.6,
-      "run_id": "a881b318129d",
+      "seconds": 11.6,
+      "run_id": "3649dfa12b2e",
       "unresolved": []
     },
     {
@@ -323,8 +324,8 @@
       "llm_calls": 0,
       "changed_files": [],
       "reproducibility_gap": false,
-      "seconds": 73.7,
-      "run_id": "baseline-7d4fe5dc7f18",
+      "seconds": 10.9,
+      "run_id": "baseline-c0207935df3d",
       "unresolved": []
     },
     {
@@ -341,8 +342,8 @@
       "llm_calls": 0,
       "changed_files": [],
       "reproducibility_gap": false,
-      "seconds": 73.0,
-      "run_id": "5e9c3f0b6aaf",
+      "seconds": 10.0,
+      "run_id": "919ec7c4755f",
       "unresolved": [
         "test_failure"
       ]
@@ -361,8 +362,8 @@
       "llm_calls": 0,
       "changed_files": [],
       "reproducibility_gap": true,
-      "seconds": 81.5,
-      "run_id": "baseline-6fe34e24b12f",
+      "seconds": 10.5,
+      "run_id": "baseline-2d13dbcaeef6",
       "unresolved": []
     },
     {
@@ -381,8 +382,8 @@
         "requirements.txt"
       ],
       "reproducibility_gap": false,
-      "seconds": 85.5,
-      "run_id": "0e72872d74f6",
+      "seconds": 11.3,
+      "run_id": "23d0595ccdfb",
       "unresolved": []
     },
     {
@@ -399,8 +400,8 @@
       "llm_calls": 0,
       "changed_files": [],
       "reproducibility_gap": false,
-      "seconds": 71.0,
-      "run_id": "baseline-238215973839",
+      "seconds": 9.2,
+      "run_id": "baseline-92a520d97af4",
       "unresolved": []
     },
     {
@@ -419,8 +420,8 @@
         ".env.example"
       ],
       "reproducibility_gap": false,
-      "seconds": 76.8,
-      "run_id": "66e6f8c3e331",
+      "seconds": 10.5,
+      "run_id": "15d169e9b055",
       "unresolved": []
     },
     {
@@ -439,8 +440,8 @@
         "requirements.txt"
       ],
       "reproducibility_gap": false,
-      "seconds": 82.2,
-      "run_id": "baseline-9c9938be9b3e",
+      "seconds": 10.8,
+      "run_id": "baseline-d0427bbf82f1",
       "unresolved": []
     },
     {
@@ -460,8 +461,8 @@
         "requirements.txt"
       ],
       "reproducibility_gap": false,
-      "seconds": 121.6,
-      "run_id": "c2a294a0919e",
+      "seconds": 22.1,
+      "run_id": "69a5e3d2fd02",
       "unresolved": []
     },
     {
@@ -478,8 +479,8 @@
       "llm_calls": 0,
       "changed_files": [],
       "reproducibility_gap": false,
-      "seconds": 74.8,
-      "run_id": "baseline-0b392e4b6f6a",
+      "seconds": 8.7,
+      "run_id": "baseline-1ad0c58da810",
       "unresolved": []
     },
     {
@@ -498,8 +499,8 @@
         "package.json"
       ],
       "reproducibility_gap": false,
-      "seconds": 87.8,
-      "run_id": "ac859f962673",
+      "seconds": 11.2,
+      "run_id": "b19bcdefe92a",
       "unresolved": []
     },
     {
@@ -518,8 +519,8 @@
         "requirements.txt"
       ],
       "reproducibility_gap": false,
-      "seconds": 80.1,
-      "run_id": "baseline-48a4822f5235",
+      "seconds": 10.9,
+      "run_id": "baseline-84d74216e0a1",
       "unresolved": []
     },
     {
@@ -538,8 +539,8 @@
         "requirements.txt"
       ],
       "reproducibility_gap": false,
-      "seconds": 98.4,
-      "run_id": "085c37249dca",
+      "seconds": 9.5,
+      "run_id": "a89df94eae07",
       "unresolved": []
     },
     {
@@ -556,8 +557,8 @@
       "llm_calls": 0,
       "changed_files": [],
       "reproducibility_gap": false,
-      "seconds": 97.6,
-      "run_id": "baseline-3dcdf7e3ecdf",
+      "seconds": 9.2,
+      "run_id": "baseline-5a00f320afb0",
       "unresolved": []
     },
     {
@@ -576,8 +577,8 @@
         "requirements.txt"
       ],
       "reproducibility_gap": false,
-      "seconds": 178.6,
-      "run_id": "b316f2e11e7e",
+      "seconds": 11.7,
+      "run_id": "fc85c59f129b",
       "unresolved": []
     }
   ],
@@ -589,8 +590,9 @@
       "false_claim_rate": 0.769,
       "mean_proven_level": 3.15,
       "mean_rungs_passed": 2.08,
-      "median_seconds": 76.8,
-      "llm_calls": 0
+      "median_seconds": 10.5,
+      "llm_calls": 0,
+      "errors": 0
     },
     "repodoctor": {
       "repos": 13,
@@ -599,8 +601,9 @@
       "false_claim_rate": 0.0,
       "mean_proven_level": 5.85,
       "mean_rungs_passed": 3.62,
-      "median_seconds": 85.6,
+      "median_seconds": 11.2,
       "llm_calls": 0,
+      "errors": 0,
       "matches_expectation": 13
     }
   }
