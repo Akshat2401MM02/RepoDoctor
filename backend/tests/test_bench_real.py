@@ -45,13 +45,13 @@ def test_slug():
 
 def test_load_repos_file(tmp_path):
     f = tmp_path / "repos.txt"
-    f.write_text("# real repos\npsf/requests\n\nhttps://github.com/psf/requests\npallets/click 8.1.7\n")
+    f.write_text("# real repos\npsf/requests\n\nhttps://github.com/psf/requests\npallets/click 8.1.7\n", encoding="utf-8")
     assert load_repos_file(f) == [RepoSpec("https://github.com/psf/requests"),
                                   RepoSpec("https://github.com/pallets/click", "8.1.7")]
-    f.write_text("psf/requests\nnot a url at all\n")
+    f.write_text("psf/requests\nnot a url at all\n", encoding="utf-8")
     with pytest.raises(ValueError, match="repos.txt:2"):
         load_repos_file(f)
-    f.write_text("# nothing\n")
+    f.write_text("# nothing\n", encoding="utf-8")
     with pytest.raises(ValueError, match="no repositories"):
         load_repos_file(f)
 
@@ -62,14 +62,14 @@ def git_repo(tmp_path):
     src.mkdir()
 
     def git(*a):
-        return subprocess.run(["git", *a], cwd=src, check=True, capture_output=True, text=True).stdout.strip()
+        return subprocess.run(["git", *a], cwd=src, check=True, capture_output=True, text=True, encoding="utf-8").stdout.strip()
 
     git("init", "-q", "-b", "main")
-    (src / "app.py").write_text("V = 1\n")
+    (src / "app.py").write_text("V = 1\n", encoding="utf-8")
     git("add", "."), git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "one")
     first = git("rev-parse", "HEAD")
     git("tag", "v1")
-    (src / "app.py").write_text("V = 2\n")
+    (src / "app.py").write_text("V = 2\n", encoding="utf-8")
     git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qam", "two")
     return src, first, git("rev-parse", "HEAD")
 
@@ -77,9 +77,13 @@ def git_repo(tmp_path):
 def test_checkout_pins_commit(git_repo, tmp_path):
     src, first, second = git_repo
     assert checkout(str(src), None, tmp_path / "head") == second
-    assert (tmp_path / "head" / "app.py").read_text() == "V = 2\n"
+    assert (tmp_path / "head" / "app.py").read_text(encoding="utf-8") == "V = 2\n"
     assert checkout(str(src), "v1", tmp_path / "tag") == first
-    assert (tmp_path / "tag" / "app.py").read_text() == "V = 1\n"
+    assert (tmp_path / "tag" / "app.py").read_text(encoding="utf-8") == "V = 1\n"
+    # Re-checkout into an existing directory replaces it, even with read-only files (git packs on Windows).
+    (tmp_path / "tag" / "app.py").chmod(0o444)
+    assert checkout(str(src), None, tmp_path / "tag") == second
+    assert (tmp_path / "tag" / "app.py").read_text(encoding="utf-8") == "V = 2\n"
     with pytest.raises(RuntimeError, match="git fetch failed"):
         checkout(str(src), "no-such-ref", tmp_path / "bad")
 
@@ -120,8 +124,8 @@ def test_run_benchmark_on_repos(git_repo, tmp_path, runs_dir, monkeypatch):
     assert rows["o/good", "repodoctor"]["error"] == "RuntimeError: boom"
     assert rows["o/gone", "baseline"]["error"].startswith("RuntimeError: git fetch failed")
     assert result["summary"]["repodoctor"]["errors"] == 2
-    assert json.loads((out / "latest.json").read_text())["kind"] == "real"
-    md = (out / "latest.md").read_text()
+    assert json.loads((out / "latest.json").read_text(encoding="utf-8"))["kind"] == "real"
+    md = (out / "latest.md").read_text(encoding="utf-8")
     assert "| Repository |" in md and f"`{second[:12]}`" in md and "error: RuntimeError: boom" in md
 
 
@@ -133,7 +137,7 @@ def test_cli_bench_repos_errors(tmp_path, capsys):
 
 def test_cli_bench_repos_passes_specs(tmp_path, monkeypatch):
     f = tmp_path / "repos.txt"
-    f.write_text("psf/requests v2.32.3\n")
+    f.write_text("psf/requests v2.32.3\n", encoding="utf-8")
     got = {}
 
     def fake_run(names, **kw):

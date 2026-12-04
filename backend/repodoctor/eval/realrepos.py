@@ -15,9 +15,12 @@ recorded in the results so the run can be reproduced.
 """
 from __future__ import annotations
 
+import os
 import re
 import shutil
+import stat
 import subprocess
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -77,16 +80,26 @@ def load_repos_file(path: Path) -> list[RepoSpec]:
 
 
 def _git(args: list[str], cwd: Path, timeout: int = 600) -> str:
-    proc = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, timeout=timeout)
+    proc = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                          timeout=timeout)
     if proc.returncode != 0:
         raise RuntimeError(f"git {args[0]} failed: {proc.stderr.strip()[-500:]}")
     return proc.stdout.strip()
 
 
+def _force_remove(func, path, _exc) -> None:
+    """Windows: git marks pack files read-only, which makes rmtree fail; clear the bit and retry."""
+    os.chmod(path, stat.S_IWRITE)
+    func(path)
+
+
 def checkout(url: str, ref: str | None, dest: Path) -> str:
     """Shallow-fetch `ref` (default: remote HEAD) of `url` into `dest`. Returns the commit SHA."""
     if dest.exists():
-        shutil.rmtree(dest)
+        if sys.version_info >= (3, 12):
+            shutil.rmtree(dest, onexc=_force_remove)
+        else:  # onerror is deprecated from 3.12 but is the only option on 3.11
+            shutil.rmtree(dest, onerror=_force_remove)
     dest.mkdir(parents=True)
     _git(["init", "-q"], dest)
     _git(["fetch", "-q", "--depth", "1", "--", url, ref or "HEAD"], dest)

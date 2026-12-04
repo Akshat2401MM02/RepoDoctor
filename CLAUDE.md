@@ -10,7 +10,8 @@ verification ladder plus clean-room re-verification. Built as an internship-port
   - `diagnosis/classifier.py`: log → typed `Diagnosis`
   - `repair/rules.py`: deterministic fixes; `repair/actions.py`: policy (tests/CI protected, command allowlist) + executor; `repair/llm.py`: optional LLM fallback
   - `agent/graph.py`: LangGraph state machine with git checkpoints and rollback on regression
-  - `eval/baseline.py`, `eval/bench.py`: naive-agent baseline and claimed-vs-proven metrics
+  - `eval/baseline.py`, `eval/bench.py`: naive-agent baseline and claimed-vs-proven metrics;
+    `eval/realrepos.py`: repos-file parsing and pinned shallow checkout for `bench --repos`
   - `api/`: FastAPI + SSE, SQLAlchemy (SQLite/Postgres), Redis worker
 - `benchmarks/fixtures/`: 13 broken repos, each with `repodoctor.expect.json`
 - `frontend/`: React + TypeScript dashboard (Vite, proxies /api to :8000)
@@ -24,6 +25,7 @@ python -m pytest -q -m e2e           # end-to-end agent runs (needs PyPI access)
 ruff check repodoctor tests
 repodoctor fix <fixture|git-url> --sandbox local
 repodoctor bench --workers 3
+repodoctor bench --repos ../benchmarks/repos.example.txt   # real GitHub URLs, results in benchmarks/results/real/
 repodoctor serve                      # then: cd ../frontend && npm run dev
 ```
 
@@ -40,6 +42,6 @@ repodoctor serve                      # then: cd ../frontend && npm run dev
 - Read and write files with `encoding="utf-8"`.
 
 ## Next ideas
-- `repodoctor bench --repos repos.txt`: evaluate on real GitHub URLs
+- Run `bench --repos` on a real sample (implemented and unit-tested, but no live run recorded yet)
 - Database sidecar containers from docker-compose for the Postgres/MySQL rung
 - Exercise Docker sandbox mode end to end
