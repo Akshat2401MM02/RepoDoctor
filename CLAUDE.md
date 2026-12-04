@@ -35,6 +35,8 @@ repodoctor serve                      # then: cd ../frontend && npm run dev
 - Developed on Linux; Windows-native local sandbox works (developer runs on Windows / Python 3.14).
   Docker sandbox mode is written but has not been run yet.
 - The LLM fallback has only been tested with a scripted fake client.
+- `bench --repos` on 3 pinned real repos (local sandbox, Python 3.13): RepoDoctor 2/3 verified with empty patches,
+  0 false claims; baseline 2/3 verified, 1 false claim. Results in `benchmarks/results/real/`.
 
 ## Conventions
 - Never let repairs edit tests, conftest or CI. That is a core design principle.
@@ -42,6 +44,6 @@ repodoctor serve                      # then: cd ../frontend && npm run dev
 - Read and write files with `encoding="utf-8"`.
 
 ## Next ideas
-- Run `bench --repos` on a real sample (implemented and unit-tested, but no live run recorded yet)
+- Grow the real-repo sample in `benchmarks/repos.example.txt`; switch to an older Python when old pins break on the newest one (itsdangerous 2.2.0: freezegun 1.4.0 crashes on 3.13)
 - Database sidecar containers from docker-compose for the Postgres/MySQL rung
 - Exercise Docker sandbox mode end to end

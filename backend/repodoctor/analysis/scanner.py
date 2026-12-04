@@ -27,7 +27,7 @@ SKIP_DIRS = {
     "build", ".tox", ".mypy_cache", ".pytest_cache", "site-packages", ".idea", ".vscode",
 }
 STDLIB = set(sys.stdlib_module_names) | {"__future__"}
-TOOLING_FILES = {"noxfile.py", "fabfile.py"}
+TOOLING_FILES = {"noxfile.py", "fabfile.py", "setup.py"}  # build scripts get their imports from build-system.requires
 DB_DRIVERS = {
     "sqlite3": "sqlite", "sqlalchemy": "sqlalchemy", "sqlmodel": "sqlalchemy", "psycopg2": "postgres",
     "psycopg": "postgres", "asyncpg": "postgres", "pymysql": "mysql", "MySQLdb": "mysql",
@@ -289,7 +289,7 @@ def scan_repository(root: Path) -> RepoProfile:
             cur["default"] = cur["default"] or meta["default"]
             env_files.setdefault(name, set()).add(rel.as_posix())
         tablenames.extend(v.tablenames)
-        # Docs builds and task runners are tooling: their imports (sphinx themes, nox) are not needed to
+        # Docs builds, task runners and setup.py are tooling: their imports (sphinx themes, nox, setuptools) are not needed to
         # run the project, so neither probe them nor declare them as runtime dependencies.
         tooling_file = (rel.parts[0] in ("docs", "doc") and len(rel.parts) > 1) or rel.name in TOOLING_FILES
         for imp, level in v.imports:

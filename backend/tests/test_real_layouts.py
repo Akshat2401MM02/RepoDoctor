@@ -99,11 +99,13 @@ def test_pytest_test_dir_modules_are_local(tmp_path):
                      "tests/conftest.py": "import helpers\n",
                      "tests/helpers.py": "",
                      "docs/conf.py": "import pallets_sphinx_themes\n",
-                     "noxfile.py": "import nox\n"})
+                     "noxfile.py": "import nox\n",
+                     "setup.py": "from setuptools import setup\nsetup()\n"})
     p = scan_repository(tmp_path)
     assert p.used_imports == ["freezegun"]
     assert "test_pkg" not in p.undeclared_imports and "helpers" not in p.undeclared_imports
-    assert "pallets_sphinx_themes" not in p.undeclared_imports and "nox" not in p.undeclared_imports
+    for tooling in ("pallets_sphinx_themes", "nox", "setuptools"):
+        assert tooling not in p.undeclared_imports
 
 
 def test_new_dependencies_go_to_an_installed_file(tmp_path):
