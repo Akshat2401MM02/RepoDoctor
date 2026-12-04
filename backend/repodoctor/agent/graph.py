@@ -316,6 +316,10 @@ class RepoDoctorAgent:
         install = self.ladder.install_command()
         if (self.ws / ".env.example").exists():
             cmds.append("cp .env.example .env  # review values, replace placeholders")
+        from ..analysis.manifests import vcs_version_env
+
+        for key, value in vcs_version_env(self.ws).items():
+            cmds.append(f"export {key}={value}  # version comes from git tags, which a copy without history lacks")
         if install:
             cmds.append(install.replace(".repodoctor/pyproject-deps.txt", "<pyproject dependencies>"))
         assert self.report

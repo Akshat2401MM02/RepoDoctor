@@ -27,6 +27,7 @@ SKIP_DIRS = {
     "build", ".tox", ".mypy_cache", ".pytest_cache", "site-packages", ".idea", ".vscode",
 }
 STDLIB = set(sys.stdlib_module_names) | {"__future__"}
+TOOLING_FILES = {"noxfile.py", "fabfile.py"}
 DB_DRIVERS = {
     "sqlite3": "sqlite", "sqlalchemy": "sqlalchemy", "sqlmodel": "sqlalchemy", "psycopg2": "postgres",
     "psycopg": "postgres", "asyncpg": "postgres", "pymysql": "mysql", "MySQLdb": "mysql",
@@ -240,6 +241,14 @@ def scan_repository(root: Path) -> RepoProfile:
         mod = _module_name(rel, source_roots)
         if mod:
             local_top.add(mod.split(".")[0])
+        if _is_test_file(rel):
+            # pytest (rootdir "prepend" import mode) puts a test file's first ancestor directory without
+            # an __init__.py on sys.path, so its siblings import as top-level names: tests/test_pkg/...
+            # is imported as `test_pkg`. Those are local code, not packages to fetch from PyPI.
+            base = p.parent
+            while base != root and (base / "__init__.py").exists():
+                base = base.parent
+            local_top.add(p.relative_to(base).parts[0].removesuffix(".py"))
 
     module_info: dict[str, tuple[Path, _PyVisitor]] = {}
     env: dict[str, dict] = {}
@@ -270,8 +279,11 @@ def scan_repository(root: Path) -> RepoProfile:
             cur["default"] = cur["default"] or meta["default"]
             env_files.setdefault(name, set()).add(rel.as_posix())
         tablenames.extend(v.tablenames)
+        # Docs builds and task runners are tooling: their imports (sphinx themes, nox) are not needed to
+        # run the project, so neither probe them nor declare them as runtime dependencies.
+        tooling_file = (rel.parts[0] in ("docs", "doc") and len(rel.parts) > 1) or rel.name in TOOLING_FILES
         for imp, level in v.imports:
-            if level or not imp:
+            if level or not imp or tooling_file:
                 continue
             top = imp.split(".")[0]
             if top in DB_DRIVERS:

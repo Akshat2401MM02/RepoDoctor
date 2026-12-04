@@ -111,25 +111,44 @@ class VerificationLadder:
 
     # ---------------------------------------------------------------- install
     def install_command(self) -> str | None:
+        """One resolver pass over what a developer installs to run the project and its tests.
+
+        Runtime and test requirements files plus the project itself with its test extras (or PEP 735
+        test group). Docs/typing/lint/build locks are left out: see install_requirement_files.
+        """
+        from ..analysis.manifests import (
+            extras_for_tests,
+            group_requirements_for_tests,
+            install_requirement_files,
+            parse_pyproject,
+        )
+
         ws, parts = self.ws, []
         if "python" in self.profile.ecosystems:
-            reqs = [m for m in self.profile.manifests if m.endswith(".txt")]
-            # Install every requirements file in one resolver pass so conflicts surface.
+            has_pyproject = (ws / "pyproject.toml").exists()
+            extras = extras_for_tests(ws) if has_pyproject else []
+            group = group_requirements_for_tests(ws) if has_pyproject else []
+            reqs = [r.relative_to(ws).as_posix() for r in install_requirement_files(ws, bool(extras or group))]
+            # Leave out files another chosen file already pulls in with -r.
             top = [r for r in reqs if not any(
                 f"-r {Path(r).name}" in (ws / o).read_text(encoding="utf-8", errors="replace") for o in reqs if o != r)]
             pip_args = " ".join(f"-r {self.sb.quote(r)}" for r in top)
-            if (ws / "pyproject.toml").exists() or (ws / "setup.py").exists():
-                from ..analysis.manifests import parse_pyproject
-
-                deps, _, installable = parse_pyproject(ws / "pyproject.toml") if (ws / "pyproject.toml").exists() else ({}, None, False)
+            extra_reqs: list[str] = list(group)
+            if has_pyproject or (ws / "setup.py").exists():
+                deps, _, installable = parse_pyproject(ws / "pyproject.toml") if has_pyproject else ({}, None, False)
                 if installable or (ws / "setup.py").exists():
-                    pip_args += " -e ."
+                    target = f".[{','.join(extras)}]" if extras else "."
+                    pip_args += f" -e {self.sb.quote(target) if extras else target}"
                 elif deps:
                     import tomllib
 
-                    raw = tomllib.loads((ws / "pyproject.toml").read_text(encoding="utf-8", errors="replace")).get("project", {}).get("dependencies", [])
-                    (ws / ".repodoctor" / "pyproject-deps.txt").write_text("\n".join(raw) + "\n", encoding="utf-8")
-                    pip_args += " -r .repodoctor/pyproject-deps.txt"
+                    data = tomllib.loads((ws / "pyproject.toml").read_text(encoding="utf-8", errors="replace"))
+                    project = data.get("project", {})
+                    extra_reqs = list(project.get("dependencies", [])) + [
+                        r for e in extras for r in project.get("optional-dependencies", {}).get(e, [])] + extra_reqs
+            if extra_reqs:
+                (ws / ".repodoctor" / "pyproject-deps.txt").write_text("\n".join(extra_reqs) + "\n", encoding="utf-8")
+                pip_args += " -r .repodoctor/pyproject-deps.txt"
             if pip_args.strip():
                 parts.append(f"python -m pip install --no-input {pip_args.strip()}")
         if "node" in self.profile.ecosystems:

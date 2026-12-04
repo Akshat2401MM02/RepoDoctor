@@ -13,7 +13,7 @@ from pathlib import Path
 from packaging.version import InvalidVersion, Version
 
 from ..analysis.import_map import normalize, package_for_import
-from ..analysis.manifests import parse_requirement, requirements_files
+from ..analysis.manifests import parse_requirement, requirement_kind, requirements_files
 from ..models import Diagnosis, FailureKind, RepairAction, RepoProfile
 from ..sandbox.base import Sandbox, load_dotenv
 
@@ -29,7 +29,8 @@ def _primary_manifest(ws: Path) -> str:
         return main.relative_to(ws).as_posix()
     if (ws / "pyproject.toml").exists() and re.search(r"^dependencies\s*=", (ws / "pyproject.toml").read_text(encoding="utf-8", errors="replace"), re.M):
         return "pyproject.toml"
-    prod = [r for r in reqs if not re.search(r"dev|test|lint|doc", r.name)]
+    # Only a file the install step actually uses (never docs/build/typing locks).
+    prod = [r for r in reqs if requirement_kind(r) == "runtime"]
     if prod:
         return prod[0].relative_to(ws).as_posix()
     return "requirements.txt"

@@ -54,9 +54,13 @@ class Sandbox(ABC):
     history: list[CommandResult] = field(default_factory=list)
     kind: str = "abstract"
 
-    # The repo's own .env (if any) is injected the way docker-compose `env_file` would.
+    # The repo's own .env (if any) is injected the way docker-compose `env_file` would. Projects that
+    # derive their version from git tags also get a pretend version, since workspaces carry no history.
     def runtime_env(self, extra: dict[str, str] | None = None) -> dict[str, str]:
-        env = load_dotenv(self.workspace / ".env")
+        from ..analysis.manifests import vcs_version_env
+
+        env = vcs_version_env(self.workspace)
+        env.update(load_dotenv(self.workspace / ".env"))
         env.update(extra or {})
         return env
 
