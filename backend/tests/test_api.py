@@ -36,3 +36,19 @@ def test_create_and_fetch_run(client):
     run = client.get(f"/api/runs/{rid}").json()
     assert run["status"] == "queued" and run["repo"] == "healthy_control"
     assert any(r["id"] == rid for r in client.get("/api/runs").json())
+
+
+def test_latest_benchmark_real_repos(client, tmp_path, monkeypatch):
+    import json
+
+    from repodoctor.api import app as app_module
+
+    fixtures = tmp_path / "fixtures"
+    fixtures.mkdir()
+    (tmp_path / "results" / "real").mkdir(parents=True)
+    (tmp_path / "results" / "latest.json").write_text(json.dumps({"kind": "fixtures"}), encoding="utf-8")
+    (tmp_path / "results" / "real" / "latest.json").write_text(json.dumps({"kind": "real"}), encoding="utf-8")
+    monkeypatch.setattr(app_module, "BENCHMARK_FIXTURES", fixtures)
+    assert client.get("/api/benchmarks/latest").json()["result"]["kind"] == "fixtures"
+    assert client.get("/api/benchmarks/latest?kind=real").json()["result"]["kind"] == "real"
+    assert client.get("/api/benchmarks/latest?kind=../../etc").status_code == 422

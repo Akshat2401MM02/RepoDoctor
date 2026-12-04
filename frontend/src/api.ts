@@ -45,14 +45,18 @@ export interface RunSummary {
   created_at: string; finished_at: string | null;
 }
 export interface RunDetail extends RunSummary { report: Report | null }
-export interface Fixture { name: string; category?: string; description?: string; fixable_without_llm?: boolean }
+export interface Fixture {
+  name: string; category?: string; description?: string; fixable_without_llm?: boolean;
+  url?: string; ref?: string | null; commit?: string | null; error?: string;  // real repositories (bench --repos)
+}
 export interface BenchRow {
   fixture: string; agent: "baseline" | "repodoctor"; claimed_success: boolean; verified_success: boolean;
   false_claim: boolean; proven_level: number; passed: number; applicable: number; scoreline: string;
-  iterations: number; seconds: number; llm_calls: number; changed_files: string[];
+  iterations: number; seconds: number; llm_calls: number; changed_files: string[]; error?: string;
 }
+export type BenchKind = "fixtures" | "real";
 export interface BenchResult {
-  generated_at: string; sandbox: string; llm: boolean; rows: BenchRow[]; fixtures: Fixture[];
+  generated_at: string; sandbox: string; llm: boolean; rows: BenchRow[]; fixtures: Fixture[]; kind?: BenchKind;
   summary: Record<string, Record<string, number>>;
 }
 
@@ -69,7 +73,8 @@ export const api = {
   createRun: (repo: string, use_llm: boolean) =>
     j<{ id: string }>("/api/runs", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ repo, use_llm }) }),
   fixtures: () => j<Fixture[]>("/api/fixtures"),
-  bench: () => j<{ running: boolean; progress: BenchRow[]; result: BenchResult | null }>("/api/benchmarks/latest"),
+  bench: (kind: BenchKind = "fixtures") =>
+    j<{ running: boolean; progress: BenchRow[]; result: BenchResult | null }>(`/api/benchmarks/latest?kind=${kind}`),
   startBench: () => j<any>("/api/benchmarks", { method: "POST" }),
 };
 
