@@ -34,7 +34,8 @@ def resolve_python_image(requested: str | None, node: bool = False) -> str:
                     version = ok[-1]
             except Exception:
                 pass
-    return f"nikolaik/python-nodejs:python{version}-nodejs20-slim" if node else f"python:{version}-slim"
+    slim = "-slim" if settings.docker_slim else ""
+    return f"nikolaik/python-nodejs:python{version}-nodejs20{slim}" if node else f"python:{version}{slim}"
 
 
 CA_ENV_VARS = ("REPODOCTOR_CA_BUNDLE", "PIP_CERT", "REQUESTS_CA_BUNDLE", "SSL_CERT_FILE")

@@ -220,3 +220,14 @@ def test_docker_sandbox_mounts_host_ca_bundle(tmp_path, monkeypatch):
     args = ds.ca_args()
     assert args[:2] == ["-v", f"{ca}:{ds.CONTAINER_CA}:ro"]
     assert f"PIP_CERT={ds.CONTAINER_CA}" in args and not any("PROXY" in a.upper() for a in args)
+
+
+def test_docker_images_have_a_compiler_by_default(monkeypatch):
+    # Slim images lack gcc: markupsafe 3.0.2's no-compiler fallback build then fails, a false "broken repo".
+    from repodoctor import config
+    from repodoctor.sandbox.docker_sandbox import resolve_python_image
+
+    assert resolve_python_image(">=3.9,<3.13") == "python:3.12"
+    assert resolve_python_image("3.10", node=True) == "nikolaik/python-nodejs:python3.10-nodejs20"
+    monkeypatch.setattr(config.settings, "docker_slim", True)
+    assert resolve_python_image("3.10") == "python:3.10-slim"
