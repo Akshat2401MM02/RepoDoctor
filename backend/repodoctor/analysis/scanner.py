@@ -107,6 +107,16 @@ class _PyVisitor(ast.NodeVisitor):
                 if alias.name != "*":
                     self.imports.append((f"{mod}.{alias.name}", node.level))
 
+    def visit_If(self, node: ast.If) -> None:
+        # `if TYPE_CHECKING:` bodies never run: their imports are for type checkers, not runtime deps.
+        t = node.test
+        if (isinstance(t, ast.Name) and t.id == "TYPE_CHECKING") or (
+                isinstance(t, ast.Attribute) and t.attr == "TYPE_CHECKING"):
+            for child in node.orelse:
+                self.visit(child)
+            return
+        self.generic_visit(node)
+
     # -- environment variables ------------------------------------------------
     @staticmethod
     def _is_environ(node: ast.AST) -> bool:

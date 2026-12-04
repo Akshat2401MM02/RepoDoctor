@@ -112,3 +112,12 @@ def test_new_dependencies_go_to_an_installed_file(tmp_path):
     assert _primary_manifest(tmp_path) == "requirements.txt"
     write(tmp_path, {"requirements/base.txt": "flask\n"})
     assert _primary_manifest(tmp_path) == "requirements/base.txt"
+
+
+def test_type_checking_imports_are_not_runtime_dependencies(tmp_path):
+    write(tmp_path, {"requirements.txt": "", "pkg/__init__.py": (
+        "import typing as t\nfrom typing import TYPE_CHECKING\n"
+        "if t.TYPE_CHECKING:\n    import typing_extensions\n"
+        "if TYPE_CHECKING:\n    from mypy_extensions import trait\nelse:\n    import attrs\n")})
+    p = scan_repository(tmp_path)
+    assert p.used_imports == ["attrs"]
