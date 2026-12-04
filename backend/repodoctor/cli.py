@@ -2,7 +2,8 @@
 
     repodoctor fix <git-url | path | fixture>   repair a repository and write a report
     repodoctor scan <path>                      print the static repository profile
-    repodoctor bench [--fixtures a,b]           RepoDoctor vs naive baseline
+    repodoctor bench [--fixtures a,b]           RepoDoctor vs naive baseline on the bundled fixtures
+    repodoctor bench --repos repos.txt          ... on real GitHub repositories (one URL per line)
     repodoctor serve                            start the API (dashboard backend)
 """
 from __future__ import annotations
@@ -67,16 +68,36 @@ def cmd_scan(args) -> int:
 
 
 def cmd_bench(args) -> int:
+    from .config import settings
     from .eval.bench import render_markdown, run_benchmark
+    from .eval.realrepos import load_repos_file
+    from .sandbox import docker_available
 
     names = args.fixtures.split(",") if args.fixtures else None
+    repos = None
+    if args.repos:
+        try:
+            repos = load_repos_file(Path(args.repos))
+        except (OSError, ValueError) as exc:
+            print(f"{C['r']}{exc}{C['x']}", file=sys.stderr)
+            return 2
+        mode = args.sandbox or settings.sandbox
+        if mode == "local" or (mode == "auto" and not docker_available()):
+            print(f"{C['y']}⚠ Running {len(repos)} untrusted repositories with the local sandbox: their install scripts "
+                  f"and tests execute on this machine. Use --sandbox docker for isolation.{C['x']}")
+        print(f"Benchmarking {len(repos)} repositories from {args.repos}")
 
     def progress(row: dict) -> None:
+        if row.get("error"):
+            print(f"  {row['fixture']:<28} {row['agent']:<11} {C['r']}error{C['x']}  {row['error'][:100]}")
+            return
         ok = f"{C['g']}verified{C['x']}" if row["verified_success"] else f"{C['r']}not verified{C['x']}"
         claim = "claimed ✓" if row["claimed_success"] else "claimed ✗"
         print(f"  {row['fixture']:<28} {row['agent']:<11} {claim}  {ok}  proven {row['proven_level']}/6  {row['seconds']}s")
 
-    result = run_benchmark(names, sandbox=args.sandbox, use_llm=args.llm, workers=args.workers, progress=progress)
+    out = Path(args.out) if args.out else None
+    result = run_benchmark(names, sandbox=args.sandbox, use_llm=args.llm, workers=args.workers, progress=progress,
+                           repos=repos, out_dir=out)
     print("\n" + render_markdown(result))
     return 0
 
@@ -102,7 +123,12 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--graph", action="store_true")
     s.set_defaults(func=cmd_scan)
     b = sub.add_parser("bench", help="benchmark against the naive baseline")
-    b.add_argument("--fixtures", default=None)
+    target = b.add_mutually_exclusive_group()
+    target.add_argument("--fixtures", default=None, help="comma-separated fixture names (default: all)")
+    target.add_argument("--repos", default=None, metavar="FILE",
+                        help="file of real repository URLs, one per line: '<url> [ref]', '#' comments")
+    b.add_argument("--out", default=None, metavar="DIR",
+                   help="results directory (default: benchmarks/results, or benchmarks/results/real with --repos)")
     b.add_argument("--sandbox", choices=["auto", "docker", "local"], default=None)
     b.add_argument("--llm", action="store_true")
     b.add_argument("--workers", type=int, default=3)

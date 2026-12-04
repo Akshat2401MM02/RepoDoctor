@@ -1,4 +1,4 @@
-"""Benchmark: RepoDoctor vs a naive agent on intentionally broken repositories.
+"""Benchmark: RepoDoctor vs a naive agent on intentionally broken fixtures or real repositories.
 
 Metrics
 -------
@@ -10,6 +10,7 @@ Metrics
 from __future__ import annotations
 
 import json
+import re
 import statistics
 import time
 from collections.abc import Callable
@@ -20,6 +21,7 @@ from ..agent.graph import RepoDoctorAgent
 from ..config import BENCHMARK_FIXTURES, settings
 from ..models import Report
 from .baseline import run_baseline
+from .realrepos import RepoSpec, checkout
 
 
 def list_fixtures() -> list[dict]:
@@ -47,13 +49,44 @@ def _row(name: str, r: Report, seconds: float) -> dict:
     }
 
 
-def run_one(name: str, sandbox: str | None, use_llm: bool) -> list[dict]:
+def _error_row(name: str, agent: str, exc: Exception, seconds: float) -> dict:
+    msg = str(exc).strip().splitlines()
+    return {
+        "fixture": name, "agent": agent, "claimed_success": False, "verified_success": False, "false_claim": False,
+        "proven_level": 0, "passed": 0, "applicable": 0, "scoreline": "", "iterations": 0, "llm_calls": 0,
+        "changed_files": [], "reproducibility_gap": False, "seconds": round(seconds, 1), "run_id": None,
+        "unresolved": [], "error": f"{type(exc).__name__}: {msg[0] if msg else ''}"[:300],
+    }
+
+
+def run_one(name: str, sandbox: str | None, use_llm: bool, source: str | None = None) -> list[dict]:
+    """Run both agents on one target. `source` is what they acquire (defaults to the fixture `name`).
+
+    A crash in one agent becomes an error row instead of aborting the whole benchmark: on real
+    repositories, an unexpected layout must not cost the results of every other repository.
+    """
+    source = source or name
     rows = []
-    t = time.monotonic()
-    rows.append(_row(name, run_baseline(name, sandbox), time.monotonic() - t))
-    t = time.monotonic()
-    rows.append(_row(name, RepoDoctorAgent(name, sandbox_mode=sandbox, use_llm=use_llm).run(), time.monotonic() - t))
+    for agent, run in (("baseline", lambda: run_baseline(source, sandbox)),
+                       ("repodoctor", lambda: RepoDoctorAgent(source, sandbox_mode=sandbox, use_llm=use_llm).run())):
+        t = time.monotonic()
+        try:
+            rows.append(_row(name, run(), time.monotonic() - t))
+        except Exception as exc:
+            rows.append(_error_row(name, agent, exc, time.monotonic() - t))
     return rows
+
+
+def _run_real(spec: RepoSpec, src_root: Path, sandbox: str | None, use_llm: bool) -> tuple[dict, list[dict]]:
+    meta = {"name": spec.slug, "url": spec.url, "ref": spec.ref, "commit": None}
+    dest = src_root / re.sub(r"[^\w.-]+", "_", spec.slug)
+    t = time.monotonic()
+    try:
+        meta["commit"] = checkout(spec.url, spec.ref, dest)
+    except Exception as exc:
+        meta["error"] = str(exc)[:300]
+        return meta, [_error_row(spec.slug, a, exc, time.monotonic() - t) for a in ("baseline", "repodoctor")]
+    return meta, run_one(spec.slug, sandbox, use_llm, source=str(dest))
 
 
 def summarize(rows: list[dict], fixtures: list[dict]) -> dict:
@@ -73,6 +106,7 @@ def summarize(rows: list[dict], fixtures: list[dict]) -> dict:
             "mean_rungs_passed": round(statistics.mean(r["passed"] for r in rs), 2),
             "median_seconds": round(statistics.median(r["seconds"] for r in rs), 1),
             "llm_calls": sum(r["llm_calls"] for r in rs),
+            "errors": sum(1 for r in rs if r.get("error")),
         }
         if agent == "repodoctor":
             summary[agent]["matches_expectation"] = sum(
@@ -82,19 +116,41 @@ def summarize(rows: list[dict], fixtures: list[dict]) -> dict:
 
 def run_benchmark(names: list[str] | None = None, sandbox: str | None = None, use_llm: bool = False,
                   workers: int = 3, out_dir: Path | None = None,
-                  progress: Callable[[dict], None] | None = None) -> dict:
-    fixtures = [f for f in list_fixtures() if not names or f["name"] in names]
+                  progress: Callable[[dict], None] | None = None, repos: list[RepoSpec] | None = None) -> dict:
+    """Benchmark the bundled fixtures (default) or, with `repos`, real repositories.
+
+    Real-repository results go to benchmarks/results/real/ by default, so they never overwrite the
+    fixture results that the dashboard and README read from benchmarks/results/.
+    """
+    results_root = BENCHMARK_FIXTURES.parent / "results"
     rows: list[dict] = []
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        for result in pool.map(lambda f: run_one(f["name"], sandbox, use_llm), fixtures):
-            rows.extend(result)
-            for r in result:
-                if progress:
-                    progress(r)
+
+    def collect(result: list[dict]) -> None:
+        rows.extend(result)
+        for r in result:
+            if progress:
+                progress(r)
+
+    if repos is not None:
+        src_root = settings.runs_dir / "bench-src" / time.strftime("%Y%m%d-%H%M%S")
+        fixtures = []
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            for meta, result in pool.map(lambda s: _run_real(s, src_root, sandbox, use_llm), repos):
+                fixtures.append(meta)
+                collect(result)
+        out_dir = out_dir or (results_root / "real")
+    else:
+        fixtures = [f for f in list_fixtures() if not names or f["name"] in names]
+        if names and (missing := sorted(set(names) - {f["name"] for f in fixtures})):
+            raise ValueError(f"unknown fixture(s): {', '.join(missing)}")
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            for result in pool.map(lambda f: run_one(f["name"], sandbox, use_llm), fixtures):
+                collect(result)
+        out_dir = out_dir or results_root
     rows.sort(key=lambda r: (r["fixture"], r["agent"]))
     result = {"generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "sandbox": sandbox or settings.sandbox,
-              "llm": use_llm, "fixtures": fixtures, "rows": rows, "summary": summarize(rows, fixtures)}
-    out_dir = out_dir or (BENCHMARK_FIXTURES.parent / "results")
+              "llm": use_llm, "kind": "real" if repos is not None else "fixtures",
+              "fixtures": fixtures, "rows": rows, "summary": summarize(rows, fixtures)}
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / "latest.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
     (out_dir / "latest.md").write_text(render_markdown(result), encoding="utf-8")
@@ -114,8 +170,20 @@ def render_markdown(result: dict) -> str:
                             ("median_seconds", "Median time (s)", False)]:
         fmt = (lambda v: f"{v * 100:.0f}%") if pct else (lambda v: f"{v}")
         lines.append(f"| {label} | {fmt(b.get(key, 0))} | {fmt(r.get(key, 0))} |")
-    lines += ["", "| Fixture | Agent | Claimed | Verified | Proven | Ladder | Iter | Time |", "|---|---|---|---|---|---|---|---|"]
+    if any(v.get("errors") for v in (b, r)):
+        lines.append(f"| Errors (agent crashed) | {b.get('errors', 0)} | {r.get('errors', 0)} |")
+    real = result.get("kind") == "real"
+    if real:
+        lines += ["", "| Repository | Commit |", "|---|---|"]
+        for f in result["fixtures"]:
+            commit = f"`{f['commit'][:12]}`" if f.get("commit") else f"fetch failed: {f.get('error', '')}"
+            lines.append(f"| [{f['name']}]({f['url']}) | {commit} |")
+    lines += ["", f"| {'Repository' if real else 'Fixture'} | Agent | Claimed | Verified | Proven | Ladder | Iter | Time |",
+              "|---|---|---|---|---|---|---|---|"]
     for row in result["rows"]:
+        if row.get("error"):
+            lines.append(f"| {row['fixture']} | {row['agent']} | – | ❌ | – | error: {row['error']} | – | {row['seconds']}s |")
+            continue
         lines.append(f"| {row['fixture']} | {row['agent']} | {'yes' if row['claimed_success'] else 'no'} | "
                      f"{'✅' if row['verified_success'] else '❌'} | {row['proven_level']}/6 | `{row['scoreline']}` | "
                      f"{row['iterations']} | {row['seconds']}s |")

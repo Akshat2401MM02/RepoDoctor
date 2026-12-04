@@ -77,6 +77,7 @@ repodoctor fix multi_failure_service --sandbox local      # a benchmark fixture
 repodoctor fix https://github.com/owner/repo              # any public repo
 repodoctor scan ../benchmarks/fixtures/db_migration       # static profile only
 repodoctor bench --workers 4                              # RepoDoctor vs naive agent
+repodoctor bench --repos ../benchmarks/repos.example.txt  # ...on real GitHub repos
 
 # 2. API + dashboard for development
 repodoctor serve                                          # :8000
@@ -120,7 +121,15 @@ frontend/              React + TypeScript dashboard (Vite)
 
 - Python and Node are supported. Go, Rust and Java would need new manifest parsers and ladder probes.
 - The Postgres and MySQL rung checks reachability and schema, but doesn't provision database containers yet (the next step is sidecar services from `docker-compose.yml`).
-- The benchmark is synthetic but controlled. The natural next step is to run `repodoctor bench` against a sample of real GitHub repositories and compare with published environment-setup benchmarks such as ResearchEnvBench (IJCAI 2026).
+- The headline benchmark is synthetic but controlled. `repodoctor bench --repos FILE` runs both agents on real GitHub repositories (see below); the next step is to compare those results with published environment-setup benchmarks such as ResearchEnvBench (IJCAI 2026).
+
+### Benchmarking real repositories
+
+```bash
+repodoctor bench --repos repos.txt --workers 4
+```
+
+`repos.txt` lists one repository per line as `<url> [ref]`. The ref is an optional tag, branch or full commit SHA; `owner/repo` and `.../tree/<ref>` URLs also work, and `#` starts a comment ([example](benchmarks/repos.example.txt)). Each repository is fetched once and pinned to a commit, and both agents start from that identical snapshot. The resolved commit is recorded so the run can be reproduced. If a repository can't be fetched or an agent crashes on it, that shows up as an error row and the other repositories still run. Results go to `benchmarks/results/real/` (change this with `--out`), so they never overwrite the fixture results. These are untrusted repositories, and the local sandbox runs their install scripts and tests directly on your machine, so prefer `--sandbox docker` for isolation. Note that the Docker sandbox has not yet been run end to end.
 
 ---
 
