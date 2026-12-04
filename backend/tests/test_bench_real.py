@@ -90,15 +90,17 @@ def test_checkout_pins_commit(git_repo, tmp_path):
 
 def test_run_benchmark_on_repos(git_repo, tmp_path, runs_dir, monkeypatch):
     src, _, second = git_repo
-    seen = []
+    seen, labels = [], []
 
-    def fake_baseline(source, sandbox):
+    def fake_baseline(source, sandbox, label=None):
         seen.append(source)
-        return Report(run_id="b", repo=source, agent="baseline", sandbox="stub", claimed_success=True)
+        labels.append(label)
+        return Report(run_id="b", repo=label, agent="baseline", sandbox="stub", claimed_success=True)
 
     class FakeAgent:
         def __init__(self, source, **kw):
             seen.append(source)
+            labels.append(kw.get("label"))
 
         def run(self):
             raise RuntimeError("boom\ntraceback detail")
@@ -119,6 +121,8 @@ def test_run_benchmark_on_repos(git_repo, tmp_path, runs_dir, monkeypatch):
     assert gone["commit"] is None and "git fetch failed" in gone["error"]
     # Both agents got the same pinned local snapshot, not separate clones.
     assert len(seen) == 2 and seen[0] == seen[1] and seen[0].startswith(str(runs_dir))
+    # ...but reports name the repository and commit, not the temporary checkout.
+    assert labels == [f"https://github.com/o/good@{second[:12]}"] * 2
     rows = {(r["fixture"], r["agent"]): r for r in result["rows"]}
     assert rows["o/good", "baseline"]["false_claim"] is True and "error" not in rows["o/good", "baseline"]
     assert rows["o/good", "repodoctor"]["error"] == "RuntimeError: boom"

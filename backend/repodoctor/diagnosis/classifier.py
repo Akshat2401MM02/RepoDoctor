@@ -7,6 +7,7 @@ recognises becomes UNKNOWN and is handed to the LLM planner (if configured).
 from __future__ import annotations
 
 import re
+import sys
 
 from ..analysis.import_map import REMOVED_STDLIB
 from ..models import CheckResult, Diagnosis, FailureKind, Level, RepoProfile, Status
@@ -58,6 +59,25 @@ def diagnose_check(check: CheckResult, profile: RepoProfile) -> list[Diagnosis]:
         add(Diagnosis(kind=FailureKind.PYTHON_VERSION, level=lvl, subject="python",
                       message=f"package requires Python {m.group(2)}, sandbox has {m.group(1)}",
                       evidence=_excerpt(log, m), data={"required": m.group(2), "have": m.group(1)}))
+
+    # ---- third-party package older than the interpreter ---------------------
+    # e.g. freezegun 1.4 calls uuid._load_system_functions, removed in Python 3.13: the pinned release
+    # predates this Python. That is version drift, not a missing module or a code defect.
+    if lvl == Level.IMPORT:
+        for r in check.details.get("results", []):
+            if r.get("ok") or r.get("kind") != "third_party":
+                continue
+            err = f"{r.get('error_type')}: {r.get('error')}"
+            m = re.search(r"module '([\w.]+)' has no attribute '(\w+)'|cannot import name '(\w+)' from '([\w.]+)'", err)
+            stdlib = ((m.group(1) or m.group(4)) or "").split(".")[0] if m else ""
+            if stdlib not in sys.stdlib_module_names:
+                continue
+            pkg = r["module"].split(".")[0]
+            attr = m.group(2) or m.group(3)
+            add(Diagnosis(kind=FailureKind.PYTHON_VERSION, level=lvl, subject=pkg, confidence=0.7,
+                          message=f"installed '{pkg}' predates this Python: it uses {stdlib}.{attr}, which this "
+                                  f"interpreter no longer provides",
+                          evidence=err[:600], data={"reason": "package_too_old", "stdlib": stdlib, "attribute": attr}))
 
     # ---- missing modules ----------------------------------------------------
     for m in re.finditer(r"(?:ModuleNotFoundError|ImportError): No module named '([\w.]+)'", log):

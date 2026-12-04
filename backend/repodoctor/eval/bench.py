@@ -59,7 +59,8 @@ def _error_row(name: str, agent: str, exc: Exception, seconds: float) -> dict:
     }
 
 
-def run_one(name: str, sandbox: str | None, use_llm: bool, source: str | None = None) -> list[dict]:
+def run_one(name: str, sandbox: str | None, use_llm: bool, source: str | None = None,
+            label: str | None = None) -> list[dict]:
     """Run both agents on one target. `source` is what they acquire (defaults to the fixture `name`).
 
     A crash in one agent becomes an error row instead of aborting the whole benchmark: on real
@@ -67,8 +68,9 @@ def run_one(name: str, sandbox: str | None, use_llm: bool, source: str | None = 
     """
     source = source or name
     rows = []
-    for agent, run in (("baseline", lambda: run_baseline(source, sandbox)),
-                       ("repodoctor", lambda: RepoDoctorAgent(source, sandbox_mode=sandbox, use_llm=use_llm).run())):
+    for agent, run in (("baseline", lambda: run_baseline(source, sandbox, label=label)),
+                       ("repodoctor", lambda: RepoDoctorAgent(source, sandbox_mode=sandbox, use_llm=use_llm,
+                                                              label=label).run())):
         t = time.monotonic()
         try:
             rows.append(_row(name, run(), time.monotonic() - t))
@@ -86,7 +88,8 @@ def _run_real(spec: RepoSpec, src_root: Path, sandbox: str | None, use_llm: bool
     except Exception as exc:
         meta["error"] = str(exc)[:300]
         return meta, [_error_row(spec.slug, a, exc, time.monotonic() - t) for a in ("baseline", "repodoctor")]
-    return meta, run_one(spec.slug, sandbox, use_llm, source=str(dest))
+    label = f"{spec.url}@{meta['commit'][:12]}"
+    return meta, run_one(spec.slug, sandbox, use_llm, source=str(dest), label=label)
 
 
 def summarize(rows: list[dict], fixtures: list[dict]) -> dict:

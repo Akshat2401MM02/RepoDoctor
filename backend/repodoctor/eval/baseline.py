@@ -23,14 +23,15 @@ from ..verify.cleanroom import cleanroom_verify
 from ..verify.ladder import VerificationLadder
 
 
-def run_baseline(repo: str, sandbox_mode: str | None = None, runs_dir: Path | None = None) -> Report:
+def run_baseline(repo: str, sandbox_mode: str | None = None, runs_dir: Path | None = None,
+                 label: str | None = None) -> Report:
     run_id = "baseline-" + new_run_id()
     ws = acquire(repo, run_id, runs_dir)
     base = snapshot(ws)
     profile = scan_repository(ws)
     sb = make_sandbox(ws, profile.python_requires, sandbox_mode, needs_node="node" in profile.ecosystems)
     sb.setup()
-    report = Report(run_id=run_id, repo=repo, agent="baseline", sandbox=sb.describe(), profile=profile)
+    report = Report(run_id=run_id, repo=label or repo, agent="baseline", sandbox=sb.describe(), profile=profile)
     try:
         ladder = VerificationLadder(sb, profile)
         cmd = ladder.install_command()

@@ -79,6 +79,9 @@ class DockerSandbox(Sandbox):
             result = self._exec("python -m pip install -q pytest", 600, {})
         return result
 
+    def can_switch_python(self, version: str) -> bool:
+        return version in SUPPORTED_PYTHONS
+
     def switch_python(self, version: str) -> CommandResult:
         """Recreate the container on a different interpreter (used by the python-version repair)."""
         self.python_version = version

@@ -123,3 +123,85 @@ def test_type_checking_imports_are_not_runtime_dependencies(tmp_path):
         "if TYPE_CHECKING:\n    from mypy_extensions import trait\nelse:\n    import attrs\n")})
     p = scan_repository(tmp_path)
     assert p.used_imports == ["attrs"]
+
+
+# ------------------------------------------------- packages older than the interpreter (itsdangerous 2.2.0)
+from repodoctor.diagnosis.classifier import diagnose_check  # noqa: E402
+from repodoctor.models import CheckResult, FailureKind, Level, RepoProfile, Status  # noqa: E402
+from repodoctor.repair.rules import RuleEngine  # noqa: E402
+from repodoctor.sandbox.local_sandbox import exact_version, find_interpreter  # noqa: E402
+
+FREEZEGUN_313 = CheckResult(level=Level.IMPORT, status=Status.FAIL, summary="1/3 imports failed", details={"results": [
+    {"module": "freezegun", "kind": "third_party", "ok": False, "error_type": "AttributeError",
+     "error": "module 'uuid' has no attribute '_load_system_functions'"},
+    {"module": "pkg", "kind": "project", "ok": True},
+    {"module": "lib", "kind": "third_party", "ok": False, "error_type": "AttributeError",
+     "error": "module 'lib.core' has no attribute 'x'"}]})  # not stdlib: not version drift
+
+
+def test_classifies_package_older_than_python():
+    diags = [d for d in diagnose_check(FREEZEGUN_313, RepoProfile(name="x")) if d.kind == FailureKind.PYTHON_VERSION]
+    assert [(d.subject, d.data["stdlib"]) for d in diags] == [("freezegun", "uuid")]
+
+
+class FakeSandbox:
+    kind = "local"
+
+    def __init__(self, ws, current, installed):
+        self.workspace, self.current, self.installed = ws, current, installed
+
+    def interpreter_version(self):
+        return self.current
+
+    def can_switch_python(self, version):
+        return version in self.installed
+
+
+def _plan(tmp_path, python_requires, installed):
+    write(tmp_path, {"requirements/tests.txt": "pytest==8.3\nfreezegun==1.4.0\n"})
+    profile = RepoProfile(name="x", python_requires=python_requires)
+    d = next(d for d in diagnose_check(FREEZEGUN_313, profile) if d.kind == FailureKind.PYTHON_VERSION)
+    actions, _ = RuleEngine(FakeSandbox(tmp_path, "3.13", installed), profile).plan([d])
+    return actions
+
+
+def test_switches_to_newest_older_python_the_repo_allows(tmp_path):
+    [a] = _plan(tmp_path, ">=3.8", {"3.11", "3.12"})
+    assert a.kind == "switch_python" and a.sandbox_changes == {"python": "3.12"}
+    [a] = _plan(tmp_path, ">=3.8,<3.12", {"3.11", "3.12"})
+    assert a.sandbox_changes == {"python": "3.11"}
+
+
+def test_unpins_when_no_older_python_is_available(tmp_path):
+    [a] = _plan(tmp_path, ">=3.8", set())
+    assert a.kind == "resolve_conflict"
+    assert a.file_edits == [{"op": "set_requirement", "path": "requirements/tests.txt", "package": "freezegun", "spec": None}]
+
+
+def test_exact_version():
+    assert [exact_version(v) for v in ("3.10", "3.10.4", "==3.10.*", " 3.12 ", ">=3.8", None, "3")] == \
+        ["3.10", "3.10", "3.10", "3.12", None, None, None]
+
+
+def test_local_sandbox_switches_interpreter(tmp_path):
+    import sys
+
+    import pytest
+
+    here = f"{sys.version_info[0]}.{sys.version_info[1]}"
+    assert find_interpreter(here) == sys.executable and find_interpreter("2.1") is None
+    other = next((v for v in ("3.13", "3.12", "3.11", "3.10") if v != here and find_interpreter(v)), None)
+    if not other:
+        pytest.skip("only one Python installed")
+    sb = LocalSandbox(workspace=write(tmp_path / "ws", {"app.py": ""}))
+    try:
+        assert sb.setup().ok and sb.interpreter_version() == here
+        assert not sb.switch_python("2.1").ok
+        assert sb.switch_python(other).ok and sb.interpreter_version() == other
+        assert other in sb.describe()
+        # The clean room is created with the switched version and must honour it.
+        room = LocalSandbox(workspace=write(tmp_path / "room", {"app.py": ""}), python_version=other)
+        assert room.setup().ok and room.interpreter_version() == other
+        room.teardown()
+    finally:
+        sb.teardown()

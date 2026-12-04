@@ -175,8 +175,45 @@ class RuleEngine:
             file_edits=[{"op": "set_requirement", "path": manifest, "package": pkg, "spec": spec}], confidence=0.8,
         )
 
+    def _older_python(self) -> tuple[str, str] | None:
+        """(current, target): the newest interpreter older than the current one that the repo allows
+        and the sandbox can switch to."""
+        from packaging.specifiers import InvalidSpecifier, SpecifierSet
+
+        cur = self.sb.interpreter_version()
+        if not cur:
+            return None
+        major, minor = (int(x) for x in cur.split("."))
+        try:
+            allowed = SpecifierSet(self.profile.python_requires or "")
+        except InvalidSpecifier:  # exact pins such as "3.10" from .python-version
+            allowed = SpecifierSet()
+        for m in range(minor - 1, 7, -1):
+            target = f"{major}.{m}"
+            if allowed.contains(f"{target}.0") and self.sb.can_switch_python(target):
+                return cur, target
+        return None
+
     def fix_python_version(self, d: Diagnosis) -> RepairAction | None:
         top = d.subject or ""
+        if d.data.get("reason") == "package_too_old":
+            # Prefer an older interpreter: it keeps the repository's pins exactly as released.
+            older = self._older_python()
+            if older:
+                cur, target = older
+                return RepairAction(
+                    kind="switch_python", title=f"Run on Python {target}: installed {top} predates Python {cur}",
+                    rationale=f"{d.message}. The repository allows Python {target}, where its pinned versions work.",
+                    sandbox_changes={"python": target}, confidence=0.75)
+            dist = package_for_import(top)
+            manifest = _manifest_declaring(self.ws, dist)
+            if manifest:
+                return RepairAction(
+                    kind="resolve_conflict", title=f"Unpin {dist} so a release that supports this Python installs",
+                    rationale=f"{d.message}, and no older interpreter is available to the sandbox.",
+                    file_edits=[{"op": "set_requirement", "path": manifest, "package": dist, "spec": None}],
+                    confidence=0.6)
+            return None
         if top in SHIMS:
             # Prefer the interpreter the repo asked for when the sandbox can switch to it.
             requested = self.profile.python_requires

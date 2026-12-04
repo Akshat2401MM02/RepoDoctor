@@ -93,6 +93,16 @@ class Sandbox(ABC):
     def describe(self) -> str:
         return self.kind
 
+    def interpreter_version(self) -> str | None:
+        """"X.Y" of the Python the sandbox actually runs, or None if it cannot be determined."""
+        res = self._exec('python -c "import sys; print(sys.version_info[0], sys.version_info[1])"', 60, {})
+        parts = res.stdout.split()
+        return ".".join(parts[:2]) if res.ok and len(parts) >= 2 else None
+
+    def can_switch_python(self, version: str) -> bool:
+        """Whether switch_python(version) can succeed (sandboxes without switching say no)."""
+        return False
+
     def quote(self, arg: str) -> str:
         """Quote one argument for the sandbox's shell (POSIX sh unless overridden)."""
         import shlex
