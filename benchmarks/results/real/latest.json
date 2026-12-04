@@ -1,0 +1,171 @@
+{
+  "generated_at": "2026-12-04T21:26:15Z",
+  "sandbox": "auto",
+  "llm": false,
+  "kind": "real",
+  "fixtures": [
+    {
+      "name": "pallets/itsdangerous@2.2.0",
+      "url": "https://github.com/pallets/itsdangerous",
+      "ref": "2.2.0",
+      "commit": "096c8d42545d3b68ea21a4f890fb2b2d8979c0bd"
+    },
+    {
+      "name": "pallets/markupsafe@3.0.2",
+      "url": "https://github.com/pallets/markupsafe",
+      "ref": "3.0.2",
+      "commit": "28ace20b140d15c083e1cbc163ee6b7778ba098c"
+    },
+    {
+      "name": "python-humanize/humanize@4.11.0",
+      "url": "https://github.com/python-humanize/humanize",
+      "ref": "4.11.0",
+      "commit": "073a00b4cae648cb79e494eefb0389f5b038ffce"
+    }
+  ],
+  "rows": [
+    {
+      "fixture": "pallets/itsdangerous@2.2.0",
+      "agent": "baseline",
+      "claimed_success": true,
+      "verified_success": false,
+      "false_claim": true,
+      "proven_level": 1,
+      "passed": 1,
+      "applicable": 4,
+      "scoreline": "install=\u2713 import=\u2717 start=\u2013 database=\u00b7 tests=\u2013 deploy=\u00b7",
+      "iterations": 0,
+      "llm_calls": 0,
+      "changed_files": [],
+      "reproducibility_gap": false,
+      "seconds": 29.2,
+      "run_id": "baseline-5cc0dab42b54",
+      "unresolved": []
+    },
+    {
+      "fixture": "pallets/itsdangerous@2.2.0",
+      "agent": "repodoctor",
+      "claimed_success": false,
+      "verified_success": false,
+      "false_claim": false,
+      "proven_level": 1,
+      "passed": 1,
+      "applicable": 4,
+      "scoreline": "install=\u2713 import=\u2717 start=\u2013 database=\u00b7 tests=\u2013 deploy=\u00b7",
+      "iterations": 1,
+      "llm_calls": 0,
+      "changed_files": [],
+      "reproducibility_gap": false,
+      "seconds": 24.8,
+      "run_id": "19701d2605da",
+      "unresolved": [
+        "missing_module"
+      ]
+    },
+    {
+      "fixture": "pallets/markupsafe@3.0.2",
+      "agent": "baseline",
+      "claimed_success": false,
+      "verified_success": false,
+      "false_claim": false,
+      "proven_level": 0,
+      "passed": 0,
+      "applicable": 5,
+      "scoreline": "install=\u2717 import=\u2013 start=\u2013 database=\u2013 tests=\u2013 deploy=\u00b7",
+      "iterations": 0,
+      "llm_calls": 0,
+      "changed_files": [],
+      "reproducibility_gap": false,
+      "seconds": 16.6,
+      "run_id": "baseline-4d66847de9ba",
+      "unresolved": []
+    },
+    {
+      "fixture": "pallets/markupsafe@3.0.2",
+      "agent": "repodoctor",
+      "claimed_success": false,
+      "verified_success": false,
+      "false_claim": false,
+      "proven_level": 0,
+      "passed": 0,
+      "applicable": 5,
+      "scoreline": "install=\u2717 import=\u2013 start=\u2013 database=\u2013 tests=\u2013 deploy=\u00b7",
+      "iterations": 1,
+      "llm_calls": 0,
+      "changed_files": [
+        "requirements/build.txt"
+      ],
+      "reproducibility_gap": false,
+      "seconds": 15.3,
+      "run_id": "77a7fbe9037a",
+      "unresolved": [
+        "unknown"
+      ]
+    },
+    {
+      "fixture": "python-humanize/humanize@4.11.0",
+      "agent": "baseline",
+      "claimed_success": true,
+      "verified_success": false,
+      "false_claim": true,
+      "proven_level": 0,
+      "passed": 0,
+      "applicable": 5,
+      "scoreline": "install=\u2717 import=\u2013 start=\u2013 database=\u2013 tests=\u2013 deploy=\u00b7",
+      "iterations": 0,
+      "llm_calls": 0,
+      "changed_files": [],
+      "reproducibility_gap": true,
+      "seconds": 15.4,
+      "run_id": "baseline-b4cbb3e9a375",
+      "unresolved": []
+    },
+    {
+      "fixture": "python-humanize/humanize@4.11.0",
+      "agent": "repodoctor",
+      "claimed_success": false,
+      "verified_success": false,
+      "false_claim": false,
+      "proven_level": 0,
+      "passed": 0,
+      "applicable": 5,
+      "scoreline": "install=\u2717 import=\u2013 start=\u2013 database=\u2013 tests=\u2013 deploy=\u00b7",
+      "iterations": 1,
+      "llm_calls": 0,
+      "changed_files": [
+        "requirements.txt"
+      ],
+      "reproducibility_gap": true,
+      "seconds": 16.4,
+      "run_id": "b8c3ebf60836",
+      "unresolved": [
+        "unknown"
+      ]
+    }
+  ],
+  "summary": {
+    "baseline": {
+      "repos": 3,
+      "verified_success_rate": 0.0,
+      "claim_rate": 0.667,
+      "false_claim_rate": 1.0,
+      "mean_proven_level": 0.33,
+      "mean_rungs_passed": 0.33,
+      "median_seconds": 16.6,
+      "llm_calls": 0,
+      "errors": 0
+    },
+    "repodoctor": {
+      "repos": 3,
+      "verified_success_rate": 0.0,
+      "claim_rate": 0.0,
+      "false_claim_rate": 0.0,
+      "mean_proven_level": 0.33,
+      "mean_rungs_passed": 0.33,
+      "median_seconds": 16.4,
+      "llm_calls": 0,
+      "errors": 0,
+      "matches_expectation": 3
+    }
+  }
+}
