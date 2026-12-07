@@ -211,7 +211,9 @@ class VerificationLadder:
         log = "\n\n".join(f"[{f['kind']}] {f['module']}: {f.get('error_type')}: {f.get('error')}\n{f.get('traceback', '')}" for f in failures)
         details = {"results": results, "ok": len(results) - len(failures), "total": len(results)}
         if failures:
-            r = self._result(Level.IMPORT, Status.FAIL, f"{len(failures)}/{len(results)} imports failed", res, **details)
+            named = "; ".join(f"{f['module']} ({f.get('error_type')}: {str(f.get('error') or '').splitlines()[0][:80] if f.get('error') else ''})"
+                              for f in failures[:3]) + ("; …" if len(failures) > 3 else "")
+            r = self._result(Level.IMPORT, Status.FAIL, f"{len(failures)}/{len(results)} imports failed: {named}", res, **details)
             r.log_tail = log[-8000:]
             return r
         return self._result(Level.IMPORT, Status.PASS, f"all {len(results)} imports load", res, **details)
