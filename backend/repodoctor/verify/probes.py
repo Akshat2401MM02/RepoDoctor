@@ -122,17 +122,35 @@ try:
     socket.create_connection((host, port), timeout=3).close()
 except Exception as e:
     done(ok=False, backend=scheme, error=f"cannot reach {host}:{port}: {e}")
+ASYNC_DRIVERS = ("+asyncpg", "+aiosqlite", "+aiomysql", "+asyncmy", "+psycopg_async")
+def query_tables(sqlalchemy):
+    if not any(d in url.split("://", 1)[0] for d in ASYNC_DRIVERS):
+        eng = sqlalchemy.create_engine(url)
+        with eng.connect() as c:
+            c.execute(sqlalchemy.text("SELECT 1"))
+            return sqlalchemy.inspect(c).get_table_names()
+    # An async driver (postgresql+asyncpg://, as FastAPI apps use) needs the async engine:
+    # the sync one fails with MissingGreenlet before it ever reaches the server.
+    import asyncio
+    from sqlalchemy.ext.asyncio import create_async_engine
+    async def run():
+        eng = create_async_engine(url)
+        try:
+            async with eng.connect() as c:
+                await c.execute(sqlalchemy.text("SELECT 1"))
+                return await c.run_sync(lambda sc: sqlalchemy.inspect(sc).get_table_names())
+        finally:
+            await eng.dispose()
+    return asyncio.run(run())
 try:
     import sqlalchemy
-    eng = sqlalchemy.create_engine(url)
-    with eng.connect() as c:
-        c.execute(sqlalchemy.text("SELECT 1"))
-        tables = sqlalchemy.inspect(c).get_table_names()
-    missing = [t for t in expected if t not in tables]
-    done(ok=not missing, backend=scheme, tables=tables, missing_tables=missing,
-         error=(f"schema not migrated: missing tables {missing}" if missing else None))
 except ImportError:
     done(ok=True, backend=scheme, note="TCP reachable (sqlalchemy unavailable for a query check)")
-except Exception as e:
+try:
+    tables = query_tables(sqlalchemy)
+except Exception as e:  # a missing driver (ModuleNotFoundError: asyncpg) is a failure, not "unavailable"
     done(ok=False, backend=scheme, error=f"{type(e).__name__}: {e}")
+missing = [t for t in expected if t not in tables]
+done(ok=not missing, backend=scheme, tables=tables, missing_tables=missing,
+     error=(f"schema not migrated: missing tables {missing}" if missing else None))
 '''

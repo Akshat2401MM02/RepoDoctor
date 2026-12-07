@@ -220,3 +220,27 @@ def test_workspace_git_never_touches_the_enclosing_repository(tmp_path):
 
     force_rmtree(ws / ".git")                                       # read-only pack files are deleted too
     assert not (ws / ".git").exists()
+
+
+def test_db_probe_uses_the_async_engine_for_async_drivers(tmp_path):
+    """postgresql+asyncpg:// through a sync engine failed with MissingGreenlet before reaching the server,
+    and a missing driver used to count as a pass."""
+    import json
+    import socket
+    import subprocess
+    import sys
+
+    from repodoctor.verify.probes import DB_PROBE
+
+    with socket.socket() as srv:                      # something listening, so the TCP check passes
+        srv.bind(("127.0.0.1", 0))
+        srv.listen()
+        port = srv.getsockname()[1]
+        write(tmp_path, {"probe.py": DB_PROBE, "db.json": json.dumps({"url_env": "DATABASE_URL", "expected_tables": []})})
+        url = f"postgresql+nosuchasyncdriver_xyz://u:p@127.0.0.1:{port}/d"
+        probe = tmp_path / "probe.py"
+        for driver_url in (url, url.replace("nosuchasyncdriver_xyz", "asyncpg")):
+            out = subprocess.run([sys.executable, str(probe), str(tmp_path / "db.json")], capture_output=True, text=True,
+                                 timeout=60, env={**__import__("os").environ, "DATABASE_URL": driver_url}).stdout
+            res = json.loads(out.split("@@REPODOCTOR@@", 1)[1])
+            assert res["ok"] is False and "MissingGreenlet" not in res["error"], res
