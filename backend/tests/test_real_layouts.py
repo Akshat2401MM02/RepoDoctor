@@ -234,3 +234,35 @@ def test_docker_images_have_a_compiler_by_default(monkeypatch):
     assert resolve_python_image("3.10", node=True) == "nikolaik/python-nodejs:python3.10-nodejs20"
     monkeypatch.setattr(config.settings, "docker_slim", True)
     assert resolve_python_image("3.10") == "python:3.10-slim"
+
+
+def _start_probe(tmp_path, app_src, wait, grace):
+    import json
+    import socket
+    import subprocess
+    import sys
+
+    from repodoctor.verify.probes import START_PROBE
+
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    write(tmp_path, {"app.py": app_src, ".repodoctor/start_probe.py": START_PROBE})
+    out = subprocess.run([sys.executable, ".repodoctor/start_probe.py", f'"{sys.executable}" app.py', str(wait), str(port),
+                          str(grace)], cwd=tmp_path, capture_output=True, text=True, timeout=60,
+                         env={**__import__("os").environ, "PORT": str(port)}).stdout
+    return json.loads(out.split("@@REPODOCTOR@@", 1)[1])
+
+
+SLOW_SERVER = ("import os, time\nfrom http.server import HTTPServer, BaseHTTPRequestHandler\ntime.sleep(3)\n"
+               "class H(BaseHTTPRequestHandler):\n    def do_GET(self):\n        self.send_response(200); self.end_headers()\n"
+               "HTTPServer(('127.0.0.1', int(os.environ['PORT'])), H).serve_forever()\n")
+
+
+def test_start_probe_gives_a_slow_server_time_but_not_a_dead_one(tmp_path):
+    # A server needing 3s answers within the grace period; it used to be reported as "never answered HTTP".
+    ok = _start_probe(tmp_path / "slow", SLOW_SERVER, wait=1, grace=20)
+    assert ok["http_status"] == 200 and ok["waited_s"] < 15
+    assert _start_probe(tmp_path / "nograce", SLOW_SERVER, wait=1, grace=0)["http_status"] is None
+    crash = _start_probe(tmp_path / "crash", "raise SystemExit(3)\n", wait=1, grace=20)
+    assert crash["exit_code"] == 3 and crash["waited_s"] < 5   # a dead server does not wait for the grace period

@@ -25,6 +25,7 @@ import xml.etree.ElementTree as ET
 from collections.abc import Callable
 from pathlib import Path
 
+from ..config import settings
 from ..models import CheckResult, LadderResult, Level, RepoProfile, Status
 from ..sandbox.base import CommandResult, Sandbox
 from .probes import DB_PROBE, IMPORT_PROBE, MARKER, START_PROBE
@@ -218,8 +219,9 @@ class VerificationLadder:
         probe = self._probe_path("start_probe.py", START_PROBE)
         wait = self.start_wait * (2 if entry["kind"] == "server" else 1)
         port = entry.get("port")
-        res = self.sb.run(f"python {self.sb.quote(probe)} {self.sb.quote(entry['command'])} {wait} {port or 'none'}",
-                          timeout=int(wait) + 60)
+        grace = settings.start_probe_grace_seconds if port else 0
+        res = self.sb.run(f"python {self.sb.quote(probe)} {self.sb.quote(entry['command'])} {wait} {port or 'none'} {grace}",
+                          timeout=int(wait + grace) + 60)
         data = _parse_marker(res)
         if data is None:
             return self._result(Level.START, Status.FAIL, "start probe crashed", res, entry=entry)
@@ -230,7 +232,7 @@ class VerificationLadder:
         elif data["alive"] and not port:
             status, summary = Status.PASS, f"`{entry['command']}` running for {wait:.0f}s without crashing"
         elif data["alive"] and port:
-            status, summary = Status.FAIL, f"process alive but never answered HTTP on :{port}"
+            status, summary = Status.FAIL, f"process alive but never answered HTTP on :{port} within {data.get('waited_s', wait)}s"
         elif data["exit_code"] == 0:
             status, summary = Status.PASS, f"`{entry['command']}` ran to completion (exit 0)"
         else:

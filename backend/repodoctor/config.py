@@ -22,6 +22,9 @@ class Settings:
     max_iterations: int = field(default_factory=lambda: int(os.getenv("REPODOCTOR_MAX_ITERATIONS", "8")))
     command_timeout: int = field(default_factory=lambda: int(os.getenv("REPODOCTOR_COMMAND_TIMEOUT", "600")))
     start_probe_seconds: float = field(default_factory=lambda: float(os.getenv("REPODOCTOR_START_PROBE_SECONDS", "4")))
+    # Extra time a server that is still alive gets to answer HTTP (fresh venvs start slowly, e.g. under antivirus).
+    # A crashed or answering server ends the probe at once, so only slow starts pay for it.
+    start_probe_grace_seconds: float = field(default_factory=lambda: float(os.getenv("REPODOCTOR_START_PROBE_GRACE_SECONDS", "30")))
     # Docker sandbox limits
     docker_memory: str = field(default_factory=lambda: os.getenv("REPODOCTOR_DOCKER_MEMORY", "2g"))
     docker_cpus: str = field(default_factory=lambda: os.getenv("REPODOCTOR_DOCKER_CPUS", "2"))

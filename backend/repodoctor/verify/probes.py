@@ -38,6 +38,7 @@ START_PROBE = r'''
 import json, os, subprocess, sys, time, urllib.request, urllib.error
 MARKER = "@@REPODOCTOR@@"
 cmd, wait_s, port = sys.argv[1], float(sys.argv[2]), (int(sys.argv[3]) if sys.argv[3] != "none" else None)
+grace_s = float(sys.argv[4]) if len(sys.argv) > 4 else 0.0
 env = dict(os.environ)
 if port:
     env["PORT"] = str(port)
@@ -45,8 +46,11 @@ log = open(".repodoctor/start.log", "w", encoding="utf-8")
 WINDOWS = os.name == "nt"
 kw = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if WINDOWS else {"start_new_session": True}
 proc = subprocess.Popen(cmd, shell=True, stdout=log, stderr=subprocess.STDOUT, env=env, **kw)
-http_status, deadline = None, time.time() + wait_s
-while time.time() < deadline:
+http_status, started = None, time.time()
+deadline = started + wait_s
+# A server that is still alive but not answering yet gets the grace period: slow is not broken.
+hard_deadline = deadline + (grace_s if port else 0.0)
+while time.time() < hard_deadline:
     if proc.poll() is not None:
         break
     if port:
@@ -77,7 +81,8 @@ if alive:
         proc.kill()
 log.close()
 out = open(".repodoctor/start.log", encoding="utf-8", errors="replace").read()[-6000:]
-print(MARKER + json.dumps({"alive": alive, "exit_code": exit_code, "http_status": http_status, "output": out}))
+print(MARKER + json.dumps({"alive": alive, "exit_code": exit_code, "http_status": http_status, "output": out,
+                           "waited_s": round(time.time() - started, 1)}))
 '''
 
 DB_PROBE = r'''
