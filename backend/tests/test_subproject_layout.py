@@ -244,3 +244,17 @@ def test_db_probe_uses_the_async_engine_for_async_drivers(tmp_path):
                                  timeout=60, env={**__import__("os").environ, "DATABASE_URL": driver_url}).stdout
             res = json.loads(out.split("@@REPODOCTOR@@", 1)[1])
             assert res["ok"] is False and "MissingGreenlet" not in res["error"], res
+
+
+def test_missing_time_zone_data_is_fixed_with_tzdata(tmp_path):
+    """Windows has no system time-zone database: zoneinfo raises ZoneInfoNotFoundError until `tzdata` is installed."""
+    from repodoctor.diagnosis.classifier import diagnose_check
+
+    root = write(tmp_path, {**FULLSTACK, "backend/clock.py": "from zoneinfo import ZoneInfo\nIST = ZoneInfo('Asia/Kolkata')\n"})
+    profile = scan_repository(root)
+    log = ("[project] main: ZoneInfoNotFoundError: 'No time zone found with key Asia/Kolkata'\n"
+           "zoneinfo._common.ZoneInfoNotFoundError: 'No time zone found with key Asia/Kolkata'")
+    diags = diagnose_check(CheckResult(level=Level.IMPORT, status=Status.FAIL, summary="", log_tail=log), profile)
+    assert [(d.kind.value, d.subject) for d in diags] == [("missing_module", "tzdata")]
+    actions, _ = RuleEngine(LocalSandbox(workspace=root, project_dir="backend"), profile).plan(diags)
+    assert actions[0].file_edits == [{"op": "add_requirement", "path": "backend/requirements.txt", "package": "tzdata"}]
