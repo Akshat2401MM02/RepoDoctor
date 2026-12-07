@@ -41,6 +41,31 @@ def execute(run_id: str) -> None:
         db.update_run(run_id, status="error", error=str(exc), finished_at=utcnow())
 
 
+INTERRUPTED = "interrupted: the server stopped during this run; start it again"
+
+
+def recover_in_process_runs() -> dict[str, list[str]]:
+    """After a restart without Redis, the in-memory queue is gone but the database still says queued/running.
+
+    Queued runs never started, so they are queued again. Running ones were cut off mid-way and their workspace
+    is half-built, so they are marked as errors rather than silently restarted. With Redis the queue survives
+    restarts and workers own their runs, so nothing is touched.
+    """
+    recovered: dict[str, list[str]] = {"requeued": [], "interrupted": []}
+    if settings.redis_url:
+        return recovered
+    for row in db.unfinished_runs():
+        if row.status == "running":
+            db.update_run(row.id, status="error", error=INTERRUPTED, finished_at=utcnow())
+            recovered["interrupted"].append(row.id)
+        else:
+            submit(row.id)
+            recovered["requeued"].append(row.id)
+    if any(recovered.values()):
+        log.info("recovered runs after restart: %s", recovered)
+    return recovered
+
+
 def submit(run_id: str) -> None:
     if settings.redis_url:
         import redis

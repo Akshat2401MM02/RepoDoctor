@@ -26,6 +26,7 @@ from . import db, worker
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     db.init_db()
+    worker.recover_in_process_runs()  # runs queued before the last restart would otherwise stay "queued" forever
     yield
 
 

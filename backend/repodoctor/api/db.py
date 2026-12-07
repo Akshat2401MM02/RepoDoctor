@@ -90,6 +90,13 @@ def list_runs(limit: int = 50) -> list[RunRow]:
         return list(s.scalars(select(RunRow).order_by(RunRow.created_at.desc()).limit(limit)))
 
 
+def unfinished_runs() -> list[RunRow]:
+    """Runs still marked queued or running, oldest first."""
+    with Session() as s:
+        return list(s.scalars(select(RunRow).where(RunRow.status.in_(("queued", "running")))
+                              .order_by(RunRow.created_at)))
+
+
 def get_run(run_id: str) -> RunRow | None:
     with Session() as s:
         return s.get(RunRow, run_id)

@@ -5,6 +5,8 @@ os.environ["DATABASE_URL"] = f"sqlite:///{tempfile.mkdtemp()}/api-test.db"
 
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
 
 from repodoctor.api import app as app_module
 
@@ -52,3 +54,30 @@ def test_latest_benchmark_real_repos(client, tmp_path, monkeypatch):
     assert client.get("/api/benchmarks/latest").json()["result"]["kind"] == "fixtures"
     assert client.get("/api/benchmarks/latest?kind=real").json()["result"]["kind"] == "real"
     assert client.get("/api/benchmarks/latest?kind=../../etc").status_code == 422
+
+
+def test_restart_recovers_runs_lost_from_the_in_process_queue(monkeypatch, tmp_path):
+    # Without Redis the queue lives in memory: stopping `repodoctor serve` used to leave runs "queued" forever.
+    from repodoctor.api import db, worker
+
+    # A private database: recovery rewrites every unfinished run, so never touch a real repodoctor.db.
+    engine = create_engine(f"sqlite:///{tmp_path / 'recover.db'}")
+    monkeypatch.setattr(db, "engine", engine)
+    monkeypatch.setattr(db, "Session", sessionmaker(engine, expire_on_commit=False))
+    submitted = []
+    monkeypatch.setattr(worker, "submit", submitted.append)
+    monkeypatch.setattr(worker.settings, "redis_url", None)
+    db.init_db()
+    for rid in ("rq-queued", "rq-running", "rq-done"):
+        db.create_run(rid, "healthy_control", False)
+    db.update_run("rq-running", status="running")
+    db.update_run("rq-done", status="verified")
+
+    recovered = worker.recover_in_process_runs()
+    assert "rq-queued" in recovered["requeued"] and "rq-queued" in submitted
+    assert recovered["interrupted"] == ["rq-running"] and "rq-done" not in submitted
+    row = db.get_run("rq-running")
+    assert row.status == "error" and row.error.startswith("interrupted") and row.finished_at
+
+    monkeypatch.setattr(worker.settings, "redis_url", "redis://example:6379/0")   # Redis keeps its own queue
+    assert worker.recover_in_process_runs() == {"requeued": [], "interrupted": []}
