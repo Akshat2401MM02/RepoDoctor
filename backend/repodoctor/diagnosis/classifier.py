@@ -94,6 +94,14 @@ def diagnose_check(check: CheckResult, profile: RepoProfile) -> list[Diagnosis]:
         else:
             add(Diagnosis(kind=FailureKind.MISSING_MODULE, level=lvl, subject=top,
                           message=f"module '{top}' is imported but not installed", evidence=_excerpt(log, m)))
+    # zoneinfo reads the OS time-zone database, which Windows does not have: there it needs the `tzdata` package
+    # (python.org documents it as the fallback source). Code that works on a Linux server fails to import here.
+    m = re.search(r"ZoneInfoNotFoundError: .*?No time zone found with key ([\w/+-]+)", log)
+    if m:
+        add(Diagnosis(kind=FailureKind.MISSING_MODULE, level=lvl, subject="tzdata",
+                      message=f"time zone '{m.group(1)}' not found: this platform has no system time-zone database, "
+                              "so zoneinfo needs the 'tzdata' package",
+                      evidence=_excerpt(log, m), data={"package": "tzdata"}))
     for m in re.finditer(r"Cannot find module '([^'./][^']*)'", log):
         spec = m.group(1)
         name = "/".join(spec.split("/")[:2]) if spec.startswith("@") else spec.split("/")[0]
