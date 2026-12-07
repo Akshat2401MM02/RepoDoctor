@@ -29,7 +29,8 @@ def run_baseline(repo: str, sandbox_mode: str | None = None, runs_dir: Path | No
     ws = acquire(repo, run_id, runs_dir)
     base = snapshot(ws)
     profile = scan_repository(ws)
-    sb = make_sandbox(ws, profile.python_requires, sandbox_mode, needs_node="node" in profile.ecosystems)
+    sb = make_sandbox(ws, profile.python_requires, sandbox_mode, needs_node="node" in profile.ecosystems,
+                      project_dir=profile.python_root)
     sb.setup()
     report = Report(run_id=run_id, repo=label or repo, agent="baseline", sandbox=sb.describe(), profile=profile)
     try:
@@ -40,13 +41,13 @@ def run_baseline(repo: str, sandbox_mode: str | None = None, runs_dir: Path | No
             res = sb.run(cmd)
             if not res.ok:
                 # Naive fix: drop every version pin and try again.
-                for req in ws.glob("requirements*.txt"):
+                for req in (ws / profile.python_root).glob("requirements*.txt"):
                     req.write_text(re.sub(r"^([A-Za-z0-9._-]+)\s*[=<>!~].*$", r"\1", req.read_text(encoding="utf-8", errors="replace"), flags=re.M))
                 res = sb.run(cmd)
             claimed = res.ok
             if claimed and profile.test_framework == "pytest":
                 # Naive fix: pip install whatever module name the traceback mentions, once.
-                t = sb.run("python -m pytest -q -x --tb=line -p no:cacheprovider", timeout=300)
+                t = sb.run(sb.in_project("python -m pytest -q -x --tb=line -p no:cacheprovider"), timeout=300)
                 for mod in dict.fromkeys(re.findall(r"No module named '([\w]+)", t.output)):
                     sb.run(f"python -m pip install -q {mod}")
         report.claimed_success = claimed
@@ -60,7 +61,7 @@ def run_baseline(repo: str, sandbox_mode: str | None = None, runs_dir: Path | No
     final, logs = cleanroom_verify(ws, sandbox_mode, replay=[])
     report.initial_ladder = report.final_ladder = final
     report.cleanroom_log = logs
-    report.verified_success = final.all_green
+    report.verified_success = final.verified
     report.patch, report.changed_files = diff(ws, base)
     report.stop_reason = "baseline finished"
     report.finished_at = utcnow()

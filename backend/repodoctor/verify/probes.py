@@ -42,7 +42,9 @@ grace_s = float(sys.argv[4]) if len(sys.argv) > 4 else 0.0
 env = dict(os.environ)
 if port:
     env["PORT"] = str(port)
-log = open(".repodoctor/start.log", "w", encoding="utf-8")
+# Next to this probe (the workspace's .repodoctor/), not the working directory: the app may start from a subfolder.
+LOG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "start.log")
+log = open(LOG_PATH, "w", encoding="utf-8")
 WINDOWS = os.name == "nt"
 kw = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if WINDOWS else {"start_new_session": True}
 proc = subprocess.Popen(cmd, shell=True, stdout=log, stderr=subprocess.STDOUT, env=env, **kw)
@@ -80,7 +82,7 @@ if alive:
     except Exception:
         proc.kill()
 log.close()
-out = open(".repodoctor/start.log", encoding="utf-8", errors="replace").read()[-6000:]
+out = open(LOG_PATH, encoding="utf-8", errors="replace").read()[-6000:]
 print(MARKER + json.dumps({"alive": alive, "exit_code": exit_code, "http_status": http_status, "output": out,
                            "waited_s": round(time.time() - started, 1)}))
 '''

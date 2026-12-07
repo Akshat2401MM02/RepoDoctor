@@ -88,6 +88,20 @@ class LadderResult(BaseModel):
         return all(c.status in (Status.PASS, Status.NA) for c in self.checks)
 
     @property
+    def proves_running(self) -> bool:
+        """Something actually ran: an import, a start or a test rung passed.
+
+        Install alone proves nothing when there was nothing to install, and every other rung being
+        "not applicable" usually means RepoDoctor could not find the code, not that it works.
+        """
+        return any(c.status == Status.PASS for c in self.checks
+                   if c.level in (Level.IMPORT, Level.START, Level.TESTS))
+
+    @property
+    def verified(self) -> bool:
+        return self.all_green and self.proves_running
+
+    @property
     def first_failure(self) -> CheckResult | None:
         for level in LADDER_ORDER:
             c = self.get(level)
@@ -140,6 +154,8 @@ class RepoProfile(BaseModel):
     name: str
     ecosystems: list[str] = Field(default_factory=list)          # python, node
     python_requires: str | None = None
+    # Folder holding the Python project when it is not the repo root (e.g. "backend" next to "frontend").
+    python_root: str = ""
     node_engine: str | None = None
     manifests: list[str] = Field(default_factory=list)
     declared_deps: dict[str, str] = Field(default_factory=dict)   # normalized name -> spec
@@ -151,6 +167,8 @@ class RepoProfile(BaseModel):
     test_framework: str | None = None
     test_files: list[str] = Field(default_factory=list)
     static_test_count: int = 0
+    # test_*.py files that are standalone scripts (own __main__ runner, no pytest): collecting them would run them.
+    test_scripts: list[str] = Field(default_factory=list)
     env_vars: list[EnvVar] = Field(default_factory=list)
     database: DatabaseInfo = Field(default_factory=DatabaseInfo)
     deploy_files: list[str] = Field(default_factory=list)

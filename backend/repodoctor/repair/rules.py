@@ -22,22 +22,25 @@ SHIMS = {"distutils": "setuptools", "imghdr": "standard-imghdr", "telnetlib": "s
          "smtpd": "aiosmtpd"}
 
 
-def _primary_manifest(ws: Path) -> str:
-    reqs = requirements_files(ws)
+def _primary_manifest(ws: Path, project: str = "") -> str:
+    """The manifest new dependencies go in, relative to `ws`; `project` is the Python project's folder."""
+    pr = ws / project
+    reqs = requirements_files(pr)
     main = next((r for r in reqs if r.name == "requirements.txt"), None)
     if main:
         return main.relative_to(ws).as_posix()
-    if (ws / "pyproject.toml").exists() and re.search(r"^dependencies\s*=", (ws / "pyproject.toml").read_text(encoding="utf-8", errors="replace"), re.M):
-        return "pyproject.toml"
+    if (pr / "pyproject.toml").exists() and re.search(r"^dependencies\s*=", (pr / "pyproject.toml").read_text(encoding="utf-8", errors="replace"), re.M):
+        return (Path(project) / "pyproject.toml").as_posix()
     # Only a file the install step actually uses (never docs/build/typing locks).
     prod = [r for r in reqs if requirement_kind(r) == "runtime"]
     if prod:
         return prod[0].relative_to(ws).as_posix()
-    return "requirements.txt"
+    return (Path(project) / "requirements.txt").as_posix()
 
 
-def _manifest_declaring(ws: Path, package: str) -> str | None:
-    candidates = [*requirements_files(ws)] + ([ws / "pyproject.toml"] if (ws / "pyproject.toml").exists() else [])
+def _manifest_declaring(ws: Path, package: str, project: str = "") -> str | None:
+    pr = ws / project
+    candidates = [*requirements_files(pr)] + ([pr / "pyproject.toml"] if (pr / "pyproject.toml").exists() else [])
     for path in candidates:
         for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
             text = raw.strip().strip('",')
@@ -104,6 +107,7 @@ class RuleEngine:
         self.sb = sandbox
         self.ws = sandbox.workspace
         self.profile = profile
+        self.project = profile.python_root  # Python project folder: manifests, .env and migrations live here
 
     def plan(self, diagnoses: list[Diagnosis]) -> tuple[list[RepairAction], list[Diagnosis]]:
         actions, unhandled = [], []
@@ -136,9 +140,9 @@ class RuleEngine:
         pkg = d.data.get("package") or package_for_import(d.subject or "")
         if not pkg:
             return None
-        if _manifest_declaring(self.ws, pkg):
+        if _manifest_declaring(self.ws, pkg, self.project):
             return None  # declared but still missing: install failed -> other rules handle it
-        manifest = _primary_manifest(self.ws)
+        manifest = _primary_manifest(self.ws, self.project)
         mapped = "" if normalize(pkg) == normalize(d.subject or "") else f" (import name '{d.subject}' ships in the '{pkg}' distribution)"
         return RepairAction(
             kind="add_dependency", title=f"Declare missing dependency {pkg}",
@@ -150,7 +154,7 @@ class RuleEngine:
 
     def fix_no_matching_version(self, d: Diagnosis) -> RepairAction | None:
         pkg = d.subject
-        manifest = _manifest_declaring(self.ws, pkg)
+        manifest = _manifest_declaring(self.ws, pkg, self.project)
         if not manifest:
             return None
         latest = _latest_stable(d.data.get("available", []))
@@ -164,7 +168,7 @@ class RuleEngine:
 
     def fix_dependency_conflict(self, d: Diagnosis) -> RepairAction | None:
         pkg = d.subject
-        manifest = _manifest_declaring(self.ws, pkg)
+        manifest = _manifest_declaring(self.ws, pkg, self.project)
         if not manifest:
             return None
         required = (d.data.get("required") or "").strip()
@@ -206,7 +210,7 @@ class RuleEngine:
                     rationale=f"{d.message}. The repository allows Python {target}, where its pinned versions work.",
                     sandbox_changes={"python": target}, confidence=0.75)
             dist = package_for_import(top)
-            manifest = _manifest_declaring(self.ws, dist)
+            manifest = _manifest_declaring(self.ws, dist, self.project)
             if manifest:
                 return RepairAction(
                     kind="resolve_conflict", title=f"Unpin {dist} so a release that supports this Python installs",
@@ -223,12 +227,12 @@ class RuleEngine:
                     rationale=f"{d.message}; the repository pins Python {requested}.",
                     sandbox_changes={"python": requested}, confidence=0.85)
             pkg = SHIMS[top]
-            if _manifest_declaring(self.ws, pkg):
+            if _manifest_declaring(self.ws, pkg, self.project):
                 return None
             return RepairAction(
                 kind="add_dependency", title=f"Add {pkg} to provide the removed '{top}' module",
                 rationale=f"{d.message}. `{pkg}` provides a compatible implementation on modern Python.",
-                file_edits=[{"op": "add_requirement", "path": _primary_manifest(self.ws), "package": pkg}], confidence=0.75)
+                file_edits=[{"op": "add_requirement", "path": _primary_manifest(self.ws, self.project), "package": pkg}], confidence=0.75)
         if d.data.get("required") and self.sb.kind == "docker":
             return RepairAction(
                 kind="switch_python", title=f"Switch interpreter to satisfy Python {d.data['required']}",
@@ -246,8 +250,9 @@ class RuleEngine:
 
     # ------------------------------------------------------------ environment
     def fix_env_vars(self, diags: list[Diagnosis]) -> RepairAction | None:
-        current = load_dotenv(self.ws / ".env")
-        example_path = self.ws / ".env.example"
+        proj = Path(self.project)
+        current = load_dotenv(self.ws / proj / ".env")
+        example_path = self.ws / proj / ".env.example"
         example = load_dotenv(example_path)
         names = [d.subject for d in diags if d.subject]
         # Fix every required-without-default variable at once instead of one per iteration.
@@ -267,23 +272,26 @@ class RuleEngine:
         edits = []
         if example_lines:
             header = "" if example_path.exists() else "# Generated by RepoDoctor: required configuration\n"
-            edits.append({"op": "append", "path": ".env.example", "content": header + "\n".join(example_lines) + "\n"})
-        edits.append({"op": "append", "path": ".env", "content": "\n".join(env_lines) + "\n"})
+            edits.append({"op": "append", "path": (proj / ".env.example").as_posix(), "content": header + "\n".join(example_lines) + "\n"})
+        edits.append({"op": "append", "path": (proj / ".env").as_posix(), "content": "\n".join(env_lines) + "\n"})
         note = f" Placeholders need real values: {', '.join(placeholders)}." if placeholders else ""
         return RepairAction(
             kind="configure_env", title=f"Provide {len(missing)} required environment variable(s)",
             rationale=f"The code reads {', '.join(missing)} without a default and fails when unset. "
                       f"Documented them in .env.example and created a local .env with safe development values.{note}",
-            file_edits=edits, setup_commands=["cp .env.example .env  # then fill in real secrets"],
+            file_edits=edits, setup_commands=[self.sb.in_project("cp .env.example .env") + "  # then fill in real secrets"],
             confidence=0.85, sandbox_changes={})
 
     # --------------------------------------------------------------- database
     def fix_db_schema_missing(self, d: Diagnosis) -> RepairAction | None:
         db = self.profile.database
         if db.migration_tool == "alembic":
-            cmd, runbook = "alembic upgrade head", "alembic upgrade head"
+            cmd = runbook = self.sb.in_project("alembic upgrade head")
         elif db.migration_tool == "script" and db.migration_files:
-            cmd = runbook = f"python {db.migration_files[0]}"
+            script = db.migration_files[0]
+            if self.project:
+                script = Path(script).relative_to(self.project).as_posix() if script.startswith(f"{self.project}/") else f"../{script}"
+            cmd = runbook = self.sb.in_project(f"python {script}")
         elif db.migration_tool == "sql" and db.migration_files:
             (self.ws / ".repodoctor").mkdir(exist_ok=True)
             (self.ws / ".repodoctor" / "apply_sql.py").write_text(APPLY_SQL, encoding="utf-8")
@@ -307,7 +315,8 @@ class RuleEngine:
             kind="db_dev_fallback", title="Use a local SQLite database for development",
             rationale=f"{d.message} and none is provisioned in the sandbox. The app uses SQLAlchemy, so a SQLite URL "
                       "is a working development fallback. Flagged as degraded: production still needs the real server.",
-            file_edits=[{"op": "append", "path": ".env", "content": f"{db.url_env}=sqlite:///./dev.db\n"}],
+            file_edits=[{"op": "append", "path": (Path(self.project) / ".env").as_posix(),
+                         "content": f"{db.url_env}=sqlite:///./dev.db\n"}],
             confidence=0.5)
 
     # ------------------------------------------------------------ deploy/config

@@ -39,7 +39,7 @@ from ..models import (
 )
 from ..repair.actions import Executor
 from ..repair.llm import LLMPlanner
-from ..repair.patch import diff, snapshot
+from ..repair.patch import diff, git, snapshot
 from ..repair.rules import RuleEngine
 from ..sandbox import make_sandbox
 from ..verify.cleanroom import cleanroom_verify
@@ -98,7 +98,7 @@ class RepoDoctorAgent:
 
     def provision(self, state: AgentState) -> AgentState:
         self.sandbox = make_sandbox(self.ws, self.profile.python_requires, self.sandbox_mode,
-                                    needs_node="node" in self.profile.ecosystems)
+                                    needs_node="node" in self.profile.ecosystems, project_dir=self.profile.python_root)
         self.emit("phase", {"phase": "provision", "message": f"Provisioning sandbox: {self.sandbox.describe()}"})
         res = self.sandbox.setup()
         if not res.ok:
@@ -229,24 +229,27 @@ class RepoDoctorAgent:
         ladder = state["ladder"]
         r = self.report
         r.final_ladder = ladder
-        r.stop_reason = getattr(self, "_stop_reason", None) or ("all applicable rungs proven" if ladder.all_green else "stopped")
+        r.stop_reason = getattr(self, "_stop_reason", None) or ("all applicable rungs proven" if ladder.verified else "stopped")
         if r.reproducibility_gap:
             r.stop_reason += "; clean-room rebuild did not reproduce the working-sandbox result"
         r.patch, r.changed_files = diff(self.ws, self.base_commit)
         r.setup_commands = self._runbook()
         r.sandbox = self.sandbox.describe()  # after any interpreter switch, so the header matches the runbook
-        if not ladder.all_green:
+        if not ladder.verified:
             final_diags: list[Diagnosis] = []
             for c in ladder.checks:
                 if c.status == Status.FAIL:
                     final_diags.extend(diagnose_check(c, self.profile))
             r.unresolved = final_diags or self._unresolved
-        r.verified_success = ladder.all_green
-        r.claimed_success = ladder.all_green  # RepoDoctor only claims what the ladder proved
+        r.verified_success = ladder.verified
+        r.claimed_success = ladder.verified  # RepoDoctor only claims what the ladder proved
         top = ladder.proven_level
-        if ladder.all_green:
+        if ladder.verified:
             r.claim = (f"Verified runnable: {ladder.passed}/{ladder.applicable} applicable rungs pass "
                        f"({ladder.scoreline()}).")
+        elif ladder.all_green:
+            r.claim = ("Not proven: nothing could be run. No rung beyond installation applied "
+                       f"({ladder.scoreline()}), so there is no evidence the project works.")
         else:
             reached = LEVEL_LABELS[LADDER_ORDER[top - 1]] if top else "nothing"
             blocked = LEVEL_LABELS[LADDER_ORDER[top]] if top < len(LADDER_ORDER) else ""
@@ -261,7 +264,7 @@ class RepoDoctorAgent:
 
     # ================================================================ routing
     def route_after_verify(self, state: AgentState) -> str:
-        if state["ladder"].all_green:
+        if state["ladder"].verified:
             self._stop_reason = "all applicable rungs proven"
             return "cleanroom"
         if state.get("iteration", 0) >= self.max_iterations:
@@ -277,8 +280,7 @@ class RepoDoctorAgent:
 
     # ================================================================ helpers
     def _git(self, *args: str) -> subprocess.CompletedProcess:
-        return subprocess.run(["git", "-c", "user.name=RepoDoctor", "-c", "user.email=bot@repodoctor.dev", *args],
-                              cwd=self.ws, capture_output=True, text=True)
+        return git(self.ws, *args)
 
     def _checkpoint(self, it: int) -> None:
         self._git("add", "-A")
@@ -316,11 +318,12 @@ class RepoDoctorAgent:
         if self.profile.python_requires:
             cmds.append(f"# python: {self.profile.python_requires}")
         install = self.ladder.install_command()
-        if (self.ws / ".env.example").exists():
-            cmds.append("cp .env.example .env  # review values, replace placeholders")
+        sb, project = self.sandbox, self.profile.python_root
+        if (self.ws / project / ".env.example").exists():
+            cmds.append(sb.in_project("cp .env.example .env") + "  # review values, replace placeholders")
         from ..analysis.manifests import vcs_version_env
 
-        for key, value in vcs_version_env(self.ws).items():
+        for key, value in vcs_version_env(self.ws / project).items():
             cmds.append(f"export {key}={value}  # version comes from git tags, which a copy without history lacks")
         if install:
             cmds.append(install.replace(".repodoctor/pyproject-deps.txt", "<pyproject dependencies>"))
@@ -328,11 +331,12 @@ class RepoDoctorAgent:
         for it in self.report.iterations:
             for o in it.outcomes:
                 if o.applied:
-                    cmds.extend(c for c in o.action.setup_commands if not c.startswith("cp .env.example"))
+                    cmds.extend(c for c in o.action.setup_commands if "cp .env.example" not in c)
         if self.profile.entrypoints:
-            cmds.append(self.profile.entrypoints[0]["command"])
+            entry = self.profile.entrypoints[0]
+            cmds.append(entry["command"] if entry["kind"] == "node" else sb.in_project(entry["command"]))
         if self.profile.test_framework == "pytest":
-            cmds.append("python -m pytest -q")
+            cmds.append(sb.in_project("python -m pytest -q"))
         return cmds
 
     def _write_outputs(self) -> None:

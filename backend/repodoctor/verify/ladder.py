@@ -125,25 +125,30 @@ class VerificationLadder:
         )
 
         ws, parts = self.ws, []
+        # pip runs from the repository root: paths name the project folder (-r backend/requirements.txt,
+        # -e backend), and pip resolves a file's own `-r` includes relative to that file.
+        prel = self.profile.python_root
+        pr = ws / prel
         if "python" in self.profile.ecosystems:
-            has_pyproject = (ws / "pyproject.toml").exists()
-            extras = extras_for_tests(ws) if has_pyproject else []
-            group = group_requirements_for_tests(ws) if has_pyproject else []
-            reqs = [r.relative_to(ws).as_posix() for r in install_requirement_files(ws, bool(extras or group))]
+            has_pyproject = (pr / "pyproject.toml").exists()
+            extras = extras_for_tests(pr) if has_pyproject else []
+            group = group_requirements_for_tests(pr) if has_pyproject else []
+            reqs = [r.relative_to(ws).as_posix() for r in install_requirement_files(pr, bool(extras or group))]
             # Leave out files another chosen file already pulls in with -r.
             top = [r for r in reqs if not any(
                 f"-r {Path(r).name}" in (ws / o).read_text(encoding="utf-8", errors="replace") for o in reqs if o != r)]
             pip_args = " ".join(f"-r {self.sb.quote(r)}" for r in top)
             extra_reqs: list[str] = list(group)
-            if has_pyproject or (ws / "setup.py").exists():
-                deps, _, installable = parse_pyproject(ws / "pyproject.toml") if has_pyproject else ({}, None, False)
-                if installable or (ws / "setup.py").exists():
-                    target = f".[{','.join(extras)}]" if extras else "."
-                    pip_args += f" -e {self.sb.quote(target) if extras else target}"
+            if has_pyproject or (pr / "setup.py").exists():
+                deps, _, installable = parse_pyproject(pr / "pyproject.toml") if has_pyproject else ({}, None, False)
+                if installable or (pr / "setup.py").exists():
+                    where = prel or "."
+                    target = f"{where}[{','.join(extras)}]" if extras else where
+                    pip_args += f" -e {self.sb.quote(target) if extras or prel else target}"
                 elif deps:
                     import tomllib
 
-                    data = tomllib.loads((ws / "pyproject.toml").read_text(encoding="utf-8", errors="replace"))
+                    data = tomllib.loads((pr / "pyproject.toml").read_text(encoding="utf-8", errors="replace"))
                     project = data.get("project", {})
                     extra_reqs = list(project.get("dependencies", [])) + [
                         r for e in extras for r in project.get("optional-dependencies", {}).get(e, [])] + extra_reqs
@@ -189,7 +194,8 @@ class VerificationLadder:
         if targets:
             (self.ws / ".repodoctor" / "import_targets.json").write_text(json.dumps(targets), encoding="utf-8")
             probe = self._probe_path("import_probe.py", IMPORT_PROBE)
-            res = self.sb.run(f"python {self.sb.quote(probe)} {self.sb.quote(self.sb.workdir + '/.repodoctor/import_targets.json')}", timeout=300)
+            res = self.sb.run(self.sb.in_project(
+                f"python {self.sb.quote(probe)} {self.sb.quote(self.sb.workdir + '/.repodoctor/import_targets.json')}"), timeout=300)
             data = _parse_marker(res)
             if data is None:
                 return self._result(Level.IMPORT, Status.FAIL, "import probe crashed", res)
@@ -220,8 +226,9 @@ class VerificationLadder:
         wait = self.start_wait * (2 if entry["kind"] == "server" else 1)
         port = entry.get("port")
         grace = settings.start_probe_grace_seconds if port else 0
-        res = self.sb.run(f"python {self.sb.quote(probe)} {self.sb.quote(entry['command'])} {wait} {port or 'none'} {grace}",
-                          timeout=int(wait + grace) + 60)
+        in_project = entry["kind"] != "node"  # npm start runs from the repository root
+        cmd = f"python {self.sb.quote(probe)} {self.sb.quote(entry['command'])} {wait} {port or 'none'} {grace}"
+        res = self.sb.run(self.sb.in_project(cmd) if in_project else cmd, timeout=int(wait + grace) + 60)
         data = _parse_marker(res)
         if data is None:
             return self._result(Level.START, Status.FAIL, "start probe crashed", res, entry=entry)
@@ -248,7 +255,8 @@ class VerificationLadder:
             return CheckResult(level=Level.DATABASE, status=Status.NA, summary="no database usage detected")
         (self.ws / ".repodoctor" / "db.json").write_text(db.model_dump_json(), encoding="utf-8")
         probe = self._probe_path("db_probe.py", DB_PROBE)
-        res = self.sb.run(f"python {self.sb.quote(probe)} {self.sb.quote(self.sb.workdir + '/.repodoctor/db.json')}", timeout=60)
+        res = self.sb.run(self.sb.in_project(
+            f"python {self.sb.quote(probe)} {self.sb.quote(self.sb.workdir + '/.repodoctor/db.json')}"), timeout=60)
         data = _parse_marker(res) or {"ok": False, "error": "db probe crashed"}
         if data.get("ok"):
             tables = data.get("tables") or []
@@ -266,12 +274,20 @@ class VerificationLadder:
             return self._result(Level.TESTS, Status.PASS if res.ok else Status.FAIL,
                                 "npm test passed" if res.ok else "npm test failed", res)
         if fw != "pytest":
-            return CheckResult(level=Level.TESTS, status=Status.NA, summary="no test suite found")
+            n = len(self.profile.test_scripts)
+            summary = (f"no pytest suite: {n} test script(s) run on their own (python test_x.py) were not checked"
+                       if n else "no test suite found")
+            return CheckResult(level=Level.TESTS, status=Status.NA, summary=summary)
         junit = self.ws / ".repodoctor" / "junit.xml"
         junit.unlink(missing_ok=True)
-        res = self.sb.run(
-            f"python -m pytest -q --tb=short -p no:cacheprovider --junitxml={self.sb.quote(self.sb.workdir + '/.repodoctor/junit.xml')}",
-            timeout=self.timeout)
+        # With standalone test scripts around, name the real test files so pytest never imports (runs) a script.
+        targets = ""
+        if self.profile.test_scripts:
+            prefix = f"{self.profile.python_root}/" if self.profile.python_root else ""
+            targets = " " + " ".join(self.sb.quote(f.removeprefix(prefix)) for f in self.profile.test_files)
+        res = self.sb.run(self.sb.in_project(
+            f"python -m pytest -q --tb=short -p no:cacheprovider --junitxml={self.sb.quote(self.sb.workdir + '/.repodoctor/junit.xml')}"
+            + targets), timeout=self.timeout)
         counts = {"tests": 0, "failures": 0, "errors": 0, "skipped": 0}
         if junit.exists():
             try:

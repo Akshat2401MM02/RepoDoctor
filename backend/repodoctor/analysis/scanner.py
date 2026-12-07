@@ -15,6 +15,7 @@ from pathlib import Path
 from ..models import DatabaseInfo, EnvVar, GraphEdge, GraphNode, RepoProfile
 from .import_map import HARNESS_PROVIDED, REMOVED_STDLIB, normalize, package_for_import
 from .manifests import (
+    find_python_root,
     parse_package_json,
     parse_pyproject,
     parse_requirements,
@@ -43,6 +44,8 @@ NODE_BUILTINS = {
 }
 URL_RE = re.compile(r"https?://(?:localhost|127\.0\.0\.1|0\.0\.0\.0)(?::(\d{2,5}))?[^\s'\"`]*")
 CREATE_TABLE_RE = re.compile(r"CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?[`\"\[]?(\w+)", re.I)
+# Where a deployment says the server listens: `uvicorn main:app --port 8000`, `gunicorn -b 0.0.0.0:8000`.
+DECLARED_PORT_RE = re.compile(r"(?:--port[= ]|--bind[= ]\S*:|-b \S*:)(\d{2,5})\b")
 
 
 def iter_files(root: Path):
@@ -198,6 +201,20 @@ def _analyse_module(tree: ast.Module) -> _PyVisitor:
     return v
 
 
+def _is_test_script(rel: Path, v: _PyVisitor) -> bool:
+    """A file named like a pytest test that is really a script run on its own (`python test_x.py`).
+
+    Pytest would import it to collect it, running its top-level code (requests to live services, servers
+    waited on), so the tests rung must not hand it to pytest. Files that import pytest are always tests.
+    """
+    name = rel.name
+    if not (name.startswith("test_") or name.endswith("_test.py")) or not name.endswith(".py"):
+        return False
+    if any(i.split(".")[0] == "pytest" for i, _ in v.imports):
+        return False
+    return v.has_main_guard or v.test_count == 0
+
+
 def _python_requires(root: Path, pyproject_req: str | None) -> str | None:
     pv = root / ".python-version"
     if pv.exists():
@@ -213,6 +230,16 @@ def _python_requires(root: Path, pyproject_req: str | None) -> str | None:
 def scan_repository(root: Path) -> RepoProfile:
     root = root.resolve()
     profile = RepoProfile(name=root.name)
+    python_root = find_python_root(root)
+    profile.python_root = python_root
+    pr, prel = root / python_root, Path(python_root)
+
+    def in_project(rel: Path) -> Path | None:
+        """`rel` relative to the Python project folder, or None if it lies outside it."""
+        try:
+            return rel.relative_to(prel)
+        except ValueError:
+            return None
 
     files = list(iter_files(root))
     profile.file_count = len(files)
@@ -220,18 +247,18 @@ def scan_repository(root: Path) -> RepoProfile:
     # ---------------------------------------------------------------- manifests
     declared: dict[str, str] = {}
     pyproject_req = None
-    for req in requirements_files(root):
+    for req in requirements_files(pr):
         profile.manifests.append(req.relative_to(root).as_posix())
         declared.update(parse_requirements(req))
-    if (root / "pyproject.toml").exists():
-        profile.manifests.append("pyproject.toml")
-        deps, pyproject_req, _ = parse_pyproject(root / "pyproject.toml")
+    if (pr / "pyproject.toml").exists():
+        profile.manifests.append((prel / "pyproject.toml").as_posix())
+        deps, pyproject_req, _ = parse_pyproject(pr / "pyproject.toml")
         declared.update(deps)
-    if (root / "setup.py").exists():
-        profile.manifests.append("setup.py")
-        declared.update(parse_setup_py(root / "setup.py"))
-    if (root / "Pipfile").exists():
-        profile.manifests.append("Pipfile")
+    if (pr / "setup.py").exists():
+        profile.manifests.append((prel / "setup.py").as_posix())
+        declared.update(parse_setup_py(pr / "setup.py"))
+    if (pr / "Pipfile").exists():
+        profile.manifests.append((prel / "Pipfile").as_posix())
 
     pkg_json = parse_package_json(root / "package.json") if (root / "package.json").exists() else {}
     if pkg_json:
@@ -242,15 +269,18 @@ def scan_repository(root: Path) -> RepoProfile:
     py_files = [(p, r) for p, r in files if p.suffix == ".py"]
     if py_files or any(m for m in profile.manifests if m != "package.json"):
         profile.ecosystems.insert(0, "python")
-    profile.python_requires = _python_requires(root, pyproject_req)
+    profile.python_requires = _python_requires(pr, None) or _python_requires(root, pyproject_req)
 
     # ---------------------------------------------------------- python modules
-    source_roots = [Path("src")] if (root / "src").is_dir() else []
+    source_roots = [prel / "src"] if (pr / "src").is_dir() else ([prel] if python_root else [])
     local_top: set[str] = set()
     for p, rel in py_files:
         mod = _module_name(rel, source_roots)
         if mod:
             local_top.add(mod.split(".")[0])
+        # Scripts often reach sibling folders through sys.path (tools/, tests_data/): a module that exists
+        # anywhere in the repository is this project's code, never a package to fetch from PyPI.
+        local_top.add(p.parent.name if p.name == "__init__.py" else p.stem)
         if _is_test_file(rel):
             # pytest (rootdir "prepend" import mode) puts a test file's first ancestor directory without
             # an __init__.py on sys.path, so its siblings import as top-level names: tests/test_pkg/...
@@ -279,8 +309,10 @@ def scan_repository(root: Path) -> RepoProfile:
         v = _analyse_module(tree)
         mod = _module_name(rel, source_roots)
         module_info[mod] = (rel, v)
-        is_test = _is_test_file(rel)
-        if is_test:
+        is_test = _is_test_file(rel) and in_project(rel) is not None  # pytest runs from the project folder
+        if is_test and _is_test_script(rel, v):
+            profile.test_scripts.append(rel.as_posix())
+        elif is_test:
             profile.test_files.append(rel.as_posix())
             profile.static_test_count += v.test_count
         for name, meta in v.env.items():
@@ -323,9 +355,10 @@ def scan_repository(root: Path) -> RepoProfile:
     # Modules safe to import in the IMPORT probe (no top-level side effects).
     skip_names = {"setup", "conftest", "manage", "noxfile", "fabfile"}
     for mod, (rel, v) in sorted(module_info.items()):
-        if _is_test_file(rel) or rel.name.removesuffix(".py") in skip_names:
-            continue
-        if rel.parts and rel.parts[0] in ("scripts", "migrations", "alembic", "docs", "examples"):
+        sub = in_project(rel)
+        if sub is None or _is_test_file(rel) or rel.name.removesuffix(".py") in skip_names:
+            continue  # only code inside the project folder is importable from where it runs
+        if sub.parts and sub.parts[0] in ("scripts", "migrations", "alembic", "docs", "examples", "tools"):
             continue
         if v.unguarded_calls and not v.app_objects:
             continue
@@ -333,11 +366,15 @@ def scan_repository(root: Path) -> RepoProfile:
 
     if profile.test_files:
         profile.test_framework = "pytest"
+    if profile.test_scripts:
+        profile.warnings.append(f"{len(profile.test_scripts)} test_*.py file(s) are standalone scripts, not pytest tests; "
+                                "they are not run by the tests rung")
 
     # ---------------------------------------------------------- env variables
     documented: set[str] = set()
-    for example in (".env.example", ".env.sample", ".env.template", "example.env"):
-        ep = root / example
+    for example in [d / name for d in dict.fromkeys((root, pr))
+                    for name in (".env.example", ".env.sample", ".env.template", "example.env")]:
+        ep = example
         if ep.exists():
             for line in ep.read_text(encoding="utf-8", errors="replace").splitlines():
                 m = re.match(r"\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=", line)
@@ -366,7 +403,7 @@ def scan_repository(root: Path) -> RepoProfile:
         if url_var:
             db.url_env = url_var.name
             db.default_url = url_var.default
-        if (root / "alembic.ini").exists():
+        if (pr / "alembic.ini").exists() or (root / "alembic.ini").exists():
             db.migration_tool = "alembic"
         sql_files = [rel for p, rel in files if p.suffix == ".sql" and (
             "migrations" in rel.parts or "schema" in rel.name or "migrate" in rel.as_posix() or "db" in rel.parts)]
@@ -387,8 +424,16 @@ def scan_repository(root: Path) -> RepoProfile:
     # ------------------------------------------------------------- entrypoints
     candidates = ["main.py", "app.py", "server.py", "run.py", "wsgi.py", "asgi.py", "api.py"]
     seen_entry: set[str] = set()
+    declared_port = None  # where the deployment config says the app listens
+    for p, rel in files:
+        n = rel.name.lower()
+        if in_project(rel) is not None and (n.startswith("dockerfile") or n == "procfile"):
+            if m := DECLARED_PORT_RE.search(p.read_text(encoding="utf-8", errors="replace")):
+                declared_port = int(m.group(1))
+                break
     for mod, (rel, v) in sorted(module_info.items(), key=lambda kv: (kv[1][0].name not in candidates, len(kv[1][0].parts))):
-        if _is_test_file(rel) or rel.parts[0] in ("scripts", "migrations", "tests"):
+        sub = in_project(rel)
+        if sub is None or _is_test_file(rel) or sub.parts[0] in ("scripts", "migrations", "tests"):
             continue
         imports = {i for i, _ in v.imports}
         is_server = any(i.split(".")[0] in SERVER_HINTS or i in SERVER_HINTS for i in imports)
@@ -399,23 +444,25 @@ def scan_repository(root: Path) -> RepoProfile:
         global_port = str(env.get("PORT", {}).get("default") or "")
         if port is None and is_server and global_port.isdigit():
             port = int(global_port)  # PORT read in a settings module elsewhere
-        if v.has_main_guard and (rel.name in candidates or is_server) and len(rel.parts) <= 2:
-            entry = {"file": rel.as_posix(), "command": f"python {rel.as_posix()}", "kind": "server" if is_server else "script", "port": port}
+        if v.has_main_guard and (rel.name in candidates or is_server) and len(sub.parts) <= 2:
+            entry = {"file": rel.as_posix(), "command": f"python {sub.as_posix()}", "kind": "server" if is_server else "script", "port": port}
         elif v.app_objects and rel.name in candidates:
             var, fw = v.app_objects[0]
+            # 8765 is the port RepoDoctor itself starts the app on to probe it, not the app's own port.
             if fw in ("fastapi", "starlette"):
                 entry = {"file": rel.as_posix(), "command": f"python -m uvicorn {mod}:{var} --host 127.0.0.1 --port 8765",
-                         "kind": "server", "port": 8765, "needs": "uvicorn"}
+                         "kind": "server", "port": 8765, "needs": "uvicorn", "probe_port": True}
             else:
                 entry = {"file": rel.as_posix(), "command": f"python -m flask --app {mod}:{var} run --port 8765",
-                         "kind": "server", "port": 8765}
+                         "kind": "server", "port": 8765, "probe_port": True}
         else:
             continue
         if entry["file"] not in seen_entry:
             seen_entry.add(entry["file"])
             profile.entrypoints.append(entry)
-            if entry.get("port"):
-                profile.service_ports.setdefault("backend", entry["port"])
+            app_port = declared_port if entry.get("probe_port") else entry.get("port")
+            if app_port:
+                profile.service_ports.setdefault("backend", app_port)
     if pkg_json:
         scripts = pkg_json.get("scripts") or {}
         if "start" in scripts:

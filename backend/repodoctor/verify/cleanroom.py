@@ -9,19 +9,24 @@ setup steps in a brand-new sandbox, and climbs the ladder again.
 from __future__ import annotations
 
 import shutil
-import subprocess
 from collections.abc import Callable
 from pathlib import Path
 
 from ..analysis.scanner import scan_repository
 from ..models import CheckResult, LadderResult
+from ..repair.patch import git
 from ..sandbox import make_sandbox
 from .ladder import VerificationLadder
 
 
 def export_tree(ws: Path, dest: Path) -> list[str]:
-    files = subprocess.run(["git", "ls-files", "-co", "--exclude-standard"], cwd=ws,
-                           capture_output=True, text=True).stdout.splitlines()
+    proc = git(ws, "ls-files", "-co", "--exclude-standard", "-z")
+    if proc.returncode != 0:
+        # An empty clean room would "pass" every rung vacuously: never verify nothing.
+        raise RuntimeError(f"clean room: git could not list the workspace files: {proc.stderr.strip()[-500:]}")
+    files = [f for f in proc.stdout.split("\0") if f]
+    if not files and any(p.name != ".git" for p in ws.iterdir()):
+        raise RuntimeError("clean room: git listed no files in a non-empty workspace")
     if dest.exists():
         shutil.rmtree(dest)
     dest.mkdir(parents=True)
@@ -44,15 +49,16 @@ def cleanroom_verify(ws: Path, sandbox_mode: str | None, replay: list[str], pyth
             shutil.copy2(ws / t, room / t)
     profile = scan_repository(room)
     sb = make_sandbox(room, python_version or profile.python_requires, sandbox_mode,
-                      needs_node="node" in profile.ecosystems)
+                      needs_node="node" in profile.ecosystems, project_dir=profile.python_root)
     logs: list[dict] = []
     try:
         setup = sb.setup()
         if not setup.ok:
             raise RuntimeError(f"clean-room sandbox setup failed: {setup.tail(10)}")
-        if (room / ".env.example").exists() and not (room / ".env").exists():
-            shutil.copy2(room / ".env.example", room / ".env")
-            logs.append({"command": "cp .env.example .env", "exit_code": 0})
+        project = room / profile.python_root
+        if (project / ".env.example").exists() and not (project / ".env").exists():
+            shutil.copy2(project / ".env.example", project / ".env")
+            logs.append({"command": sb.in_project("cp .env.example .env"), "exit_code": 0})
         ladder = VerificationLadder(sb, profile, start_wait=start_wait, command_timeout=command_timeout, on_check=on_check)
         if replay:
             install = ladder.install_command()
