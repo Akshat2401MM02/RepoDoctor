@@ -184,3 +184,39 @@ def test_clean_room_keeps_the_shipped_lockfile_but_the_patch_ignores_its_churn(t
     assert diff(ws, base) == ("", [])
     files = export_tree(ws, tmp_path / "room")
     assert "frontend/package-lock.json" in files and "api/package-lock.json" not in files
+
+
+def test_workspace_git_never_touches_the_enclosing_repository(tmp_path):
+    """Windows: deleting a clone's .git left read-only pack files behind, so the workspace had a .git folder that was
+    not a repository. git then used the enclosing RepoDoctor checkout, where runs/ is ignored: the baseline commit
+    landed there, the clean room saw no files and "passed", and a rollback would `reset --hard` that checkout."""
+    import subprocess
+
+    from repodoctor.fsutil import force_rmtree
+    from repodoctor.repair.patch import diff, snapshot
+
+    outer = tmp_path / "RepoDoctor"
+    outer.mkdir()
+
+    def outer_git(*a):
+        return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *a], cwd=outer, check=True,
+                              capture_output=True, text=True).stdout
+
+    outer_git("init", "-q")
+    (outer / ".gitignore").write_text("runs/\n", encoding="utf-8")
+    outer_git("add", ".")
+    outer_git("commit", "-qm", "init")
+    ws = write(outer / "runs" / "r1" / "workspace", {"app.py": "import requests\n", "requirements.txt": "requests\n"})
+    leftover = ws / ".git" / "objects" / "pack" / "pack-1.pack"
+    leftover.parent.mkdir(parents=True)
+    leftover.write_text("", encoding="utf-8")
+    leftover.chmod(0o444)
+
+    base = snapshot(ws)
+    assert outer_git("log", "--oneline").count("\n") == 1          # nothing committed to the enclosing repo
+    assert sorted(export_tree(ws, tmp_path / "room")) == ["app.py", "requirements.txt"]
+    (ws / "app.py").write_text("import requests  # fixed\n", encoding="utf-8")
+    assert diff(ws, base)[1] == ["app.py"]
+
+    force_rmtree(ws / ".git")                                       # read-only pack files are deleted too
+    assert not (ws / ".git").exists()

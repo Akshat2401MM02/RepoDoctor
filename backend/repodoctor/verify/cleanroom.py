@@ -13,6 +13,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from ..analysis.scanner import scan_repository
+from ..fsutil import force_rmtree
 from ..models import CheckResult, LadderResult
 from ..repair.patch import git
 from ..sandbox import make_sandbox
@@ -27,8 +28,7 @@ def export_tree(ws: Path, dest: Path) -> list[str]:
     files = [f for f in proc.stdout.split("\0") if f]
     if not files and any(p.name != ".git" for p in ws.iterdir()):
         raise RuntimeError("clean room: git listed no files in a non-empty workspace")
-    if dest.exists():
-        shutil.rmtree(dest)
+    force_rmtree(dest)
     dest.mkdir(parents=True)
     for f in files:
         src = ws / f
