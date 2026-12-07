@@ -5,6 +5,8 @@ os.environ["DATABASE_URL"] = f"sqlite:///{tempfile.mkdtemp()}/api-test.db"
 
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
 
 from repodoctor.api import app as app_module
 
@@ -54,10 +56,14 @@ def test_latest_benchmark_real_repos(client, tmp_path, monkeypatch):
     assert client.get("/api/benchmarks/latest?kind=../../etc").status_code == 422
 
 
-def test_restart_recovers_runs_lost_from_the_in_process_queue(monkeypatch):
+def test_restart_recovers_runs_lost_from_the_in_process_queue(monkeypatch, tmp_path):
     # Without Redis the queue lives in memory: stopping `repodoctor serve` used to leave runs "queued" forever.
     from repodoctor.api import db, worker
 
+    # A private database: recovery rewrites every unfinished run, so never touch a real repodoctor.db.
+    engine = create_engine(f"sqlite:///{tmp_path / 'recover.db'}")
+    monkeypatch.setattr(db, "engine", engine)
+    monkeypatch.setattr(db, "Session", sessionmaker(engine, expire_on_commit=False))
     submitted = []
     monkeypatch.setattr(worker, "submit", submitted.append)
     monkeypatch.setattr(worker.settings, "redis_url", None)
