@@ -67,7 +67,9 @@ def test_test_extras_are_installed(tmp_path):
     write(tmp_path, {"pyproject.toml": FLIT + '[project.optional-dependencies]\ntests = ["freezegun"]\ndocs = ["sphinx"]\n',
                      "pkg/__init__.py": "", "requirements-dev.txt": "pre-commit\n"})
     assert extras_for_tests(tmp_path) == ["tests"]
-    assert install_cmd(tmp_path) == "python -m pip install --no-input -e '.[tests]'"
+    # Quoted for the sandbox's shell: '.[tests]' for sh, bare .[tests] for cmd.exe on Windows.
+    target = LocalSandbox(workspace=tmp_path).quote(".[tests]")
+    assert install_cmd(tmp_path) == f"python -m pip install --no-input -e {target}"
 
 
 def test_dependency_group_is_installed(tmp_path):
@@ -190,7 +192,8 @@ def test_local_sandbox_switches_interpreter(tmp_path):
 
     here = f"{sys.version_info[0]}.{sys.version_info[1]}"
     assert find_interpreter(here) == sys.executable and find_interpreter("2.1") is None
-    other = next((v for v in ("3.13", "3.12", "3.11", "3.10") if v != here and find_interpreter(v)), None)
+    other = next((v for v in ("3.15", "3.14", "3.13", "3.12", "3.11", "3.10")
+                  if v != here and find_interpreter(v)), None)
     if not other:
         pytest.skip("only one Python installed")
     sb = LocalSandbox(workspace=write(tmp_path / "ws", {"app.py": ""}))

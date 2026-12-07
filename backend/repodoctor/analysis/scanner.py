@@ -400,7 +400,7 @@ def scan_repository(root: Path) -> RepoProfile:
         if port is None and is_server and global_port.isdigit():
             port = int(global_port)  # PORT read in a settings module elsewhere
         if v.has_main_guard and (rel.name in candidates or is_server) and len(rel.parts) <= 2:
-            entry = {"file": rel.as_posix(), "command": f"python {rel}", "kind": "server" if is_server else "script", "port": port}
+            entry = {"file": rel.as_posix(), "command": f"python {rel.as_posix()}", "kind": "server" if is_server else "script", "port": port}
         elif v.app_objects and rel.name in candidates:
             var, fw = v.app_objects[0]
             if fw in ("fastapi", "starlette"):
