@@ -13,6 +13,9 @@ EXCLUDES = ["/.repodoctor/", "/.env", "node_modules/", "__pycache__/", "*.pyc", 
 # Dockerfiles copy it, so the clean room must have it too.
 LOCKFILE = "package-lock.json"
 NO_LOCKFILE_CHURN = f":(exclude,glob)**/{LOCKFILE}"
+# A database file the repository commits (kept for the clean room) is rewritten by running the app or its tests:
+# that is runtime state, never a repair.
+NO_DB_CHURN = [":(exclude,glob)**/*.db", ":(exclude,glob)**/*.sqlite3"]
 
 
 # The workspace repository is RepoDoctor's own, made in its runs directory. On Windows git can refuse it as
@@ -48,8 +51,12 @@ def snapshot(ws: Path) -> str:
     added = git(ws, "add", "-A")
     shipped = [p.relative_to(ws).as_posix() for p in ws.rglob(LOCKFILE)
                if "node_modules" not in p.parts and ".git" not in p.parts]
-    if shipped:
-        git(ws, "add", "-f", "--", *shipped)  # tracked files are listed by `git ls-files` despite the exclude
+    listed = ws / ".repodoctor" / "shipped-ignored.txt"  # written by agent.workspace.record_shipped
+    if listed.is_file():
+        shipped += [f for f in listed.read_text(encoding="utf-8").splitlines()
+                    if f and not f.startswith(".repodoctor/") and (ws / f).is_file()]
+    for i in range(0, len(shipped), 200):
+        git(ws, "add", "-f", "--", *shipped[i:i + 200])  # tracked files are listed by `git ls-files` despite the exclude
     git(ws, "commit", "-q", "--allow-empty", "-m", "repodoctor: baseline")
     head = git(ws, "rev-parse", "HEAD")
     if head.returncode != 0 or added.returncode != 0:
@@ -60,7 +67,7 @@ def snapshot(ws: Path) -> str:
 
 def diff(ws: Path, base: str) -> tuple[str, list[str]]:
     git(ws, "add", "-A", "-N")
-    patch = git(ws, "diff", base, "--", ".", NO_LOCKFILE_CHURN).stdout
-    files = [f for f in git(ws, "diff", "--name-only", base, "--", ".", NO_LOCKFILE_CHURN).stdout.splitlines() if f]
+    patch = git(ws, "diff", base, "--", ".", NO_LOCKFILE_CHURN, *NO_DB_CHURN).stdout
+    files = [f for f in git(ws, "diff", "--name-only", base, "--", ".", NO_LOCKFILE_CHURN, *NO_DB_CHURN).stdout.splitlines() if f]
     return patch, files
 

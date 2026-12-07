@@ -11,6 +11,15 @@ if os.path.isdir("src"):
     sys.path.insert(0, os.path.join(os.getcwd(), "src"))
 targets = json.load(open(sys.argv[1]))
 results = []
+if os.environ.get("DJANGO_SETTINGS_MODULE"):
+    # Django models and forms only import after django.setup(), exactly as manage.py does before running anything.
+    try:
+        import django
+        django.setup()
+    except BaseException as exc:
+        tb = traceback.format_exc().splitlines()
+        results.append({"module": "django.setup", "kind": "project", "ok": False, "error_type": type(exc).__name__,
+                        "error": str(exc)[:500], "traceback": "\n".join(tb[-12:])})
 class Hang(Exception):
     pass
 def _alarm(*_):
@@ -47,6 +56,16 @@ LOG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "start.log")
 log = open(LOG_PATH, "w", encoding="utf-8")
 WINDOWS = os.name == "nt"
 kw = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if WINDOWS else {"start_new_session": True}
+if port:
+    # Something already answering on the port would make any HTTP reply look like this app's: refuse to guess.
+    import socket
+    try:
+        socket.create_connection(("127.0.0.1", port), timeout=1).close()
+        print(MARKER + json.dumps({"alive": False, "exit_code": None, "http_status": None, "port_in_use": True,
+                                   "waited_s": 0, "output": f"port {port} is already in use by another process"}))
+        sys.exit(0)
+    except OSError:
+        pass
 proc = subprocess.Popen(cmd, shell=True, stdout=log, stderr=subprocess.STDOUT, env=env, **kw)
 http_status, started = None, time.time()
 deadline = started + wait_s
@@ -101,8 +120,9 @@ if not url:
 safe = re.sub(r"//([^:/@]+):([^@]+)@", r"//\1:***@", url)
 res["url"] = safe
 if url.startswith("sqlite") or url.endswith((".db", ".sqlite", ".sqlite3")):
-    path = re.sub(r"^sqlite(\+\w+)?:///", "", url)
-    if path in ("", ":memory:"):
+    # SQLAlchemy writes sqlite:///rel.db (three slashes); Tortoise ORM and databases write sqlite://rel.db.
+    path = re.sub(r"^sqlite(\+\w+)?://(/)?", "", url).split("?")[0]
+    if path in ("", ":memory:", "/:memory:"):
         done(ok=True, backend="sqlite", tables=[], note="in-memory database")
     try:
         con = sqlite3.connect(path)

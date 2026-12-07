@@ -19,6 +19,10 @@ The benchmark has 13 repositories, each deliberately broken in one of the ways l
 
 The one repository RepoDoctor doesn't fix, `logic_bug`, is a genuine off-by-one in business logic. RepoDoctor reports it as an unresolved code defect instead of editing the test to make it pass. With the LLM planner turned on, it proposes a fix to the source code, and the tests verify that fix ([test](backend/tests/test_agent_e2e.py)). Full per-repository results are in [`benchmarks/results/latest.md`](benchmarks/results/latest.md). To reproduce them, run `repodoctor bench`.
 
+### Real-repository audit
+
+Fixture benchmarks only show that RepoDoctor fixes the breakages it was built for. To check whether its *errors* can be trusted, it was run on 17 real GitHub repositories (6 personal projects, 11 well-known tutorials and templates). Every diagnosis, repair and verdict was checked by hand against the code and logs. Before the audit, only 1 of 17 verdicts was fully correct: most of the reported errors were RepoDoctor's own, such as wrong package names, Poetry dependencies not read, PostgreSQL swapped for SQLite, and "verified" claims for apps that never ran. After fixing those causes, 16 of 17 verdicts are correct, there are no false success claims and no wrong edits, and missing machine prerequisites (a PostgreSQL server, libpq headers, Python 3.14) are reported as *environment, not the code*. Each mistake has a regression test named after its repository. The method, per-repository table and limits are in [docs/credibility-audit.md](docs/credibility-audit.md).
+
 ## The verification ladder
 
 | # | Rung | Evidence required |

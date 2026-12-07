@@ -33,6 +33,25 @@ def resolve_source(repo: str) -> tuple[str, str]:
     raise ValueError(f"'{repo}' is not a git URL, a benchmark fixture name or a directory")
 
 
+SHIPPED = ".repodoctor/shipped-ignored.txt"
+
+
+def record_shipped(src: Path, ws: Path) -> None:
+    """Remember files the repository commits although an ignore rule matches them (a committed `test.db`).
+
+    The workspace gets a fresh git repository whose excludes (`*.db`, `.env`, ...) would otherwise drop them from
+    the baseline, and so from the clean room: tests that rely on them would then fail for RepoDoctor's reasons.
+    """
+    proc = subprocess.run(["git", "-C", str(src), "ls-files", "-z"], capture_output=True, text=True,
+                          encoding="utf-8", errors="replace")
+    if proc.returncode != 0:
+        return
+    files = [f for f in proc.stdout.split("\0") if f and (ws / f).is_file()]
+    if files:
+        (ws / SHIPPED).parent.mkdir(parents=True, exist_ok=True)
+        (ws / SHIPPED).write_text("\n".join(files) + "\n", encoding="utf-8")
+
+
 def acquire(repo: str, run_id: str, runs_dir: Path | None = None) -> Path:
     run_dir = (runs_dir or settings.runs_dir) / run_id
     ws = run_dir / "workspace"
@@ -42,9 +61,12 @@ def acquire(repo: str, run_id: str, runs_dir: Path | None = None) -> Path:
         proc = subprocess.run(["git", "clone", "--depth", "1", loc, str(ws)], capture_output=True, text=True, timeout=600)
         if proc.returncode != 0:
             raise RuntimeError(f"git clone failed: {proc.stderr.strip()}")
+        record_shipped(ws, ws)
         # The clone's history is not needed, and a half-deleted .git (git's pack files are read-only on Windows)
         # stops being a repository: git would then use the enclosing one, e.g. RepoDoctor's own checkout.
         force_rmtree(ws / ".git")
     else:
         shutil.copytree(loc, ws, ignore=IGNORE, symlinks=True)  # never follow links out of the repo
+        if (Path(loc) / ".git").exists():
+            record_shipped(Path(loc), ws)
     return ws

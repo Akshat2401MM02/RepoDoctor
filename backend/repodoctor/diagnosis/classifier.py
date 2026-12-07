@@ -19,6 +19,59 @@ def _excerpt(text: str, match: re.Match, radius: int = 2) -> str:
     return "\n".join(lines[max(0, pos - radius): pos + radius + 1])
 
 
+BUILD_TOOLS = {
+    "pg_config": "PostgreSQL's client headers (libpq-dev / postgresql-devel, which provide pg_config)",
+    "mysql_config": "MySQL's client headers (libmysqlclient-dev / default-libmysqlclient-dev)",
+}
+
+
+def _missing_build_dependency(log: str) -> tuple[str, re.Match] | None:
+    """What a failed C build is missing from the machine: a header (`fatal error: x.h: No such file`) or a tool."""
+    m = re.search(r"fatal error: ([\w./+-]+\.h): No such file or directory", log)
+    if m:
+        header = m.group(1)
+        for tool, what in BUILD_TOOLS.items():
+            if header.startswith(tool) or (tool == "pg_config" and header in ("libpq-fe.h", "postgres_ext.h")):
+                return what, m
+        if header.startswith("Python.h"):
+            return "Python's development headers (python3-dev)", m
+        return f"the system header {header} (from a -dev / -devel package)", m
+    m = re.search(r"\b(pg_config|mysql_config) (?:executable )?not found", log)
+    if m:
+        return BUILD_TOOLS[m.group(1)], m
+    m = re.search(r"error: command '([\w./-]*(?:gcc|cc|clang|g\+\+))' failed: No such file", log) or \
+        re.search(r"\b(gcc|cc|clang|g\+\+): (?:command )?not found", log)
+    if m:
+        return "a C compiler (e.g. build-essential)", m
+    return None
+
+
+def _build_output(log: str, pkg: str, failed: list[str]) -> str:
+    """The part of a pip log that is `pkg`'s own build, or the whole log when only `pkg` failed to build."""
+    if len(failed) == 1:
+        return log
+    starts = [(m.start(), m.group(1)) for m in re.finditer(r"Building wheel for ([A-Za-z0-9][\w.-]*)", log)]
+    for k, (i, name) in enumerate(starts):
+        if name.lower() == pkg.lower():
+            end = next((j for j, n in starts[k + 1:] if n.lower() != pkg.lower()), len(log))
+            return log[i:end]
+    return ""
+
+
+def _pin_predates(spec: str | None, available: list[str]) -> bool:
+    """True for `==1.7.4` when only 1.8.0+ is offered: the release exists, just not for this Python."""
+    from packaging.version import InvalidVersion, Version
+
+    m = re.fullmatch(r"==\s*([\w.]+)", (spec or "").strip())
+    if not m or not available:
+        return False
+    try:
+        pinned = Version(m.group(1))
+        return all(Version(v) > pinned for v in available)
+    except InvalidVersion:
+        return False
+
+
 def diagnose_check(check: CheckResult, profile: RepoProfile) -> list[Diagnosis]:
     if check.status != Status.FAIL:
         return []
@@ -36,9 +89,11 @@ def diagnose_check(check: CheckResult, profile: RepoProfile) -> list[Diagnosis]:
     # ---- dependency resolution ---------------------------------------------
     for m in re.finditer(r"(?:No matching distribution found for|Could not find a version that satisfies the requirement)\s+([A-Za-z0-9._-]+)\s*([=<>!~][^\s(]*)?(?:\s*\(from versions:\s*([^)]*)\))?", log):
         versions = [v.strip() for v in (m.group(3) or "").split(",") if v.strip() and v.strip() != "none"]
-        add(Diagnosis(kind=FailureKind.NO_MATCHING_VERSION, level=lvl, subject=m.group(1),
-                      message=f"no release of {m.group(1)} matches '{m.group(2) or ''}'",
-                      evidence=_excerpt(log, m), data={"spec": m.group(2), "available": versions}))
+        older = _pin_predates(m.group(2), versions)
+        msg = (f"{m.group(1)}{m.group(2)} has no release for this Python: every version available here is newer, "
+               "so the pin predates this interpreter" if older else f"no release of {m.group(1)} matches '{m.group(2) or ''}'")
+        add(Diagnosis(kind=FailureKind.NO_MATCHING_VERSION, level=lvl, subject=m.group(1), message=msg,
+                      evidence=_excerpt(log, m), data={"spec": m.group(2), "available": versions, "pin_predates_python": older}))
     if "ResolutionImpossible" in log or "conflicting dependencies" in log:
         user_pins = re.findall(r"The user requested ([A-Za-z0-9._-]+)([=<>!~][^\s]+)", log)
         needs = re.findall(r"([A-Za-z0-9._-]+) \S+ depends on ([A-Za-z0-9._-]+)([^\s]*)", log)
@@ -54,11 +109,61 @@ def diagnose_check(check: CheckResult, profile: RepoProfile) -> list[Diagnosis]:
         add(Diagnosis(kind=FailureKind.DEPENDENCY_CONFLICT, level=lvl, subject=m.group(2),
                       message=f"{m.group(1)} needs {m.group(2)}{m.group(3)} but {m.group(4)} is installed",
                       evidence=_excerpt(log, m), data={"required": m.group(3).strip(), "installed": m.group(4)}))
+    # ---- a pinned release older than the interpreter ------------------------
+    # PyPI has wheels for a release only for the Pythons that existed when it came out. On a newer
+    # interpreter pip falls back to compiling the source distribution, which for C extensions (greenlet,
+    # numpy, psycopg2, PyMuPDF) fails. The package is fine; the interpreter is too new for the pin.
+    built: list[str] = []
+    for m in re.finditer(r"Failed to build installable wheels[^\n]*\n[^\n]*?╰─>\s*([^\n]+)", log):
+        built += [x.strip() for x in m.group(1).split(",")]
+    built += re.findall(r"(?:Failed building wheel for|Could not build wheels for) ([A-Za-z0-9][\w.-]*)", log)
+    for m in re.finditer(r"^(?:ERROR: )?Failed to build (?!installable\b)([A-Za-z0-9][\w.-]*(?: [A-Za-z0-9][\w.-]*)*)", log, re.M):
+        built += m.group(1).split()  # pip lists every failed build on one line
+    built += re.findall(r"error while generating package metadata\.?\s*\n[^\n]*?╰─>\s*([A-Za-z0-9][\w.-]*)", log)
+    built += re.findall(r"Building wheel for ([A-Za-z0-9][\w.-]*) \(pyproject\.toml\) did not run successfully", log)
+    declared = {re.sub(r"[-_.]+", "-", k).lower(): v for k, v in profile.declared_deps.items()}
+    # A build that stops on a missing system header or tool is this machine's gap, not the pin's: psycopg2 is
+    # compiled on every Python and needs libpq's headers (pg_config.h), whatever the interpreter.
+    failed = list(dict.fromkeys(b for b in built if b and not b.startswith(("'", "file:"))))
+    for pkg in failed:
+        norm = re.sub(r"[-_.]+", "-", pkg).lower()
+        spec = declared.get(norm, "")
+        m = re.search(rf"(?:Failed[^\n]*|Building wheel for|╰─>)[^\n]*\b{re.escape(pkg)}\b", log)
+        evidence = _excerpt(log, m, 3) if m else log[-1200:]
+        # The missing header must come from this package's own build output, and an exact pin that predates the
+        # interpreter is the likelier cause: on an older Python a wheel installs and nothing is compiled
+        # (microblog: psycopg2-binary==2.9.9 on 3.13; greenlet was blamed for psycopg2's pg_config.h).
+        system = None if spec.strip().startswith("==") else _missing_build_dependency(_build_output(log, pkg, failed))
+        if system:
+            what, sm = system
+            binary = " (or depend on psycopg2-binary, which ships compiled)" if norm == "psycopg2" else ""
+            add(Diagnosis(kind=FailureKind.PYTHON_VERSION, level=lvl, subject=pkg, confidence=0.85,
+                          message=f"{pkg} is compiled from source during install and needs {what}, which this machine "
+                                  f"does not have: install it{binary}",
+                          evidence=_excerpt(log, sm, 3) + "\n" + evidence,
+                          data={"reason": "system_build_dependency", "package": pkg, "spec": spec, "environment": True}))
+            continue
+        pinned = spec.strip().startswith("==")
+        add(Diagnosis(kind=FailureKind.PYTHON_VERSION, level=lvl, subject=pkg, confidence=0.75,
+                      message=f"{pkg}{spec} has no prebuilt wheel for this Python and failed to compile from source"
+                              + ("; the pinned release predates this interpreter" if pinned else ""),
+                      evidence=evidence, data={"reason": "no_wheel", "package": pkg, "spec": spec}))
+    # ---- the project's own packaging -----------------------------------------
+    m = re.search(r"Multiple top-level packages discovered in a flat-layout: \[([^\]]*)\]", log)
+    if m:
+        found = [x.strip(" '\"") for x in m.group(1).split(",") if x.strip()]
+        add(Diagnosis(kind=FailureKind.PACKAGING_INVALID, level=lvl, subject="pyproject.toml",
+                      message=f"pyproject.toml cannot be built: setuptools finds several top-level packages ({', '.join(found)}) "
+                              "and refuses to guess which to ship",
+                      evidence=_excerpt(log, m, 2), data={"packages": found}))
+
     m = re.search(r"requires a different Python: ([\d.]+) not in '([^']+)'", log)
     if m:
         add(Diagnosis(kind=FailureKind.PYTHON_VERSION, level=lvl, subject="python",
-                      message=f"package requires Python {m.group(2)}, sandbox has {m.group(1)}",
-                      evidence=_excerpt(log, m), data={"required": m.group(2), "have": m.group(1)}))
+                      message=f"Python {m.group(2)} (the project requires it; this machine runs {m.group(1)} and has "
+                              "no matching interpreter installed)",
+                      evidence=_excerpt(log, m),
+                      data={"required": m.group(2), "have": m.group(1), "environment": True}))
 
     # ---- third-party package older than the interpreter ---------------------
     # e.g. freezegun 1.4 calls uuid._load_system_functions, removed in Python 3.13: the pinned release
@@ -129,10 +234,17 @@ def diagnose_check(check: CheckResult, profile: RepoProfile) -> list[Diagnosis]:
         add(Diagnosis(kind=FailureKind.DB_SCHEMA_MISSING, level=lvl, subject=",".join(tables) or "schema",
                       message=f"database schema not migrated (missing: {', '.join(tables)})",
                       evidence=_excerpt(log, m), data={"tables": tables}))
-    for m in re.finditer(r"(?:cannot reach ([\w.-]+):(\d+)|Connection refused|could not connect to server)", log):
-        add(Diagnosis(kind=FailureKind.DB_UNREACHABLE, level=lvl, subject=m.group(1) or "database",
-                      message="database server is not reachable", evidence=_excerpt(log, m),
-                      data={"host": m.group(1), "port": m.group(2)}))
+    unreachable = list(re.finditer(r"(?:cannot reach ([\w.-]+):(\d+)|Connection refused|could not connect to server)", log))
+    if any(m.group(1) for m in unreachable):  # "cannot reach db:5432: Connection refused" is one failure, not two
+        unreachable = [m for m in unreachable if m.group(1)]
+    for m in unreachable[:3]:
+        host, port = m.group(1), m.group(2)
+        kind = {"5432": "PostgreSQL", "3306": "MySQL", "27017": "MongoDB", "6379": "Redis"}.get(port or "", "database")
+        where = f" at {host}:{port}" if host else ""
+        add(Diagnosis(kind=FailureKind.DB_UNREACHABLE, level=lvl, subject=host or "database",
+                      message=f"a running {kind} server{where} (none is reachable from this machine; start one, "
+                              "e.g. with the repository's docker compose)",
+                      evidence=_excerpt(log, m), data={"host": host, "port": port, "environment": True}))
 
     # ---- deploy / config ----------------------------------------------------
     if lvl == Level.DEPLOY:
@@ -159,6 +271,9 @@ def diagnose_check(check: CheckResult, profile: RepoProfile) -> list[Diagnosis]:
                           message=f"{test_id} fails: {reason or 'see log'} - likely a code defect, not an environment problem",
                           evidence=log[-2500:]))
 
+    if lvl == Level.START and check.details.get("port_in_use"):
+        add(Diagnosis(kind=FailureKind.START_CRASH, level=lvl, subject="port", message=f"a free port: {check.summary}",
+                      evidence=check.summary, data={"environment": True}))
     if lvl == Level.START and not out:
         add(Diagnosis(kind=FailureKind.START_CRASH, level=lvl, subject=str(check.details.get("entry", {}).get("file")),
                       message=check.summary, evidence=log[-2000:], confidence=0.5))

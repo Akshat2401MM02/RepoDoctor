@@ -50,6 +50,37 @@ def _parse_marker(result: CommandResult):
     return None
 
 
+# Base images whose default command does not run an application (a shell or a REPL). Service images (postgres,
+# nginx, redis, ...) ship their own CMD, so a Dockerfile that only adds config to them needs none.
+GENERIC_BASES = {"python", "node", "alpine", "debian", "ubuntu", "busybox", "scratch", "golang", "openjdk",
+                 "eclipse-temurin", "ruby", "php", "centos", "fedora", "amazonlinux", "rust", "bun", "oven/bun"}
+
+
+def _free_port() -> int:
+    import socket
+
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def _final_base_needs_cmd(instrs: list[str]) -> bool:
+    stages: dict[str, str] = {}
+    base = ""
+    for line in instrs:
+        parts = line.split()
+        if parts and parts[0].upper() == "FROM":
+            args = [a for a in parts[1:] if not a.startswith("--")]
+            if not args:
+                continue
+            image = args[0]
+            base = stages.get(image.lower(), image)  # FROM builder: the stage's own base
+            if len(args) >= 3 and args[1].upper() == "AS":
+                stages[args[2].lower()] = base
+    name = base.split("@")[0].rsplit(":", 1)[0].lower().removeprefix("docker.io/").removeprefix("library/")
+    return name in GENERIC_BASES or name.split("/")[-1] in GENERIC_BASES
+
+
 class VerificationLadder:
     def __init__(self, sandbox: Sandbox, profile: RepoProfile, start_wait: float = 4.0,
                  command_timeout: int = 600, on_check: Callable[[CheckResult], None] | None = None):
@@ -122,6 +153,8 @@ class VerificationLadder:
             group_requirements_for_tests,
             install_requirement_files,
             parse_pyproject,
+            poetry_builds_a_package,
+            poetry_requirements,
         )
 
         ws, parts = self.ws, []
@@ -141,7 +174,12 @@ class VerificationLadder:
             extra_reqs: list[str] = list(group)
             if has_pyproject or (pr / "setup.py").exists():
                 deps, _, installable = parse_pyproject(pr / "pyproject.toml") if has_pyproject else ({}, None, False)
-                if installable or (pr / "setup.py").exists():
+                poetry = has_pyproject and "[tool.poetry" in (pr / "pyproject.toml").read_text(encoding="utf-8", errors="replace")
+                if poetry and not (pr / "setup.py").exists() and not poetry_builds_a_package(pr):
+                    # A Poetry *application* (no package to build): `poetry install` would install its dependencies
+                    # only; `pip install -e .` fails to build. Install what Poetry would, as pip requirements.
+                    extra_reqs = poetry_requirements(pr) + extra_reqs
+                elif installable or (pr / "setup.py").exists():
                     where = prel or "."
                     target = f"{where}[{','.join(extras)}]" if extras else where
                     pip_args += f" -e {self.sb.quote(target) if extras or prel else target}"
@@ -172,11 +210,30 @@ class VerificationLadder:
             return self._result(Level.INSTALL, Status.FAIL, "dependency installation failed", res)
         if "python" in self.profile.ecosystems:
             chk = self.sb.run("python -m pip check", timeout=120)
+            if not chk.ok and not self._broken_beyond_harness(chk.stdout + chk.stderr):
+                return self._result(Level.INSTALL, Status.PASS, "dependencies installed and consistent (pip check only "
+                                    "flags RepoDoctor's own pytest, which the project does not use)", res)
             if not chk.ok:
                 return self._result(Level.INSTALL, Status.FAIL,
                                     "installed, but `pip check` reports broken requirements", chk,
                                     install_exit_code=res.exit_code)
         return self._result(Level.INSTALL, Status.PASS, "dependencies installed and consistent", res)
+
+    def _broken_beyond_harness(self, output: str) -> bool:
+        """Whether `pip check` reports a problem in the project's own dependencies.
+
+        The sandbox installs pytest to run tests. In a project that does not declare pytest, a conflict between that
+        pytest (or its own dependencies) and the project's pins is a RepoDoctor artifact, not a broken project.
+        """
+        from ..analysis.import_map import normalize
+
+        declared = {normalize(d) for d in self.profile.declared_deps}
+        harness = {"pytest", "pluggy", "iniconfig"} - declared
+        for line in output.splitlines():
+            m = re.match(r"([A-Za-z0-9][\w.-]*) \S+ (?:has requirement|requires) ", line)
+            if line.strip() and not (m and normalize(m.group(1)) in harness):
+                return True
+        return False
 
     # ----------------------------------------------------------------- import
     def check_import(self) -> CheckResult:
@@ -195,7 +252,8 @@ class VerificationLadder:
             (self.ws / ".repodoctor" / "import_targets.json").write_text(json.dumps(targets), encoding="utf-8")
             probe = self._probe_path("import_probe.py", IMPORT_PROBE)
             res = self.sb.run(self.sb.in_project(
-                f"python {self.sb.quote(probe)} {self.sb.quote(self.sb.workdir + '/.repodoctor/import_targets.json')}"), timeout=300)
+                f"python {self.sb.quote(probe)} {self.sb.quote(self.sb.workdir + '/.repodoctor/import_targets.json')}"),
+                timeout=300, env=self._django_env())
             data = _parse_marker(res)
             if data is None:
                 return self._result(Level.IMPORT, Status.FAIL, "import probe crashed", res)
@@ -218,12 +276,26 @@ class VerificationLadder:
             return r
         return self._result(Level.IMPORT, Status.PASS, f"all {len(results)} imports load", res, **details)
 
+    def _django_env(self) -> dict[str, str]:
+        """The settings module manage.py sets, so the import probe can configure Django the same way."""
+        if not any(i.split(".")[0] == "django" for i in self.profile.used_imports):
+            return {}
+        var = next((e for e in self.profile.env_vars if e.name == "DJANGO_SETTINGS_MODULE" and e.default), None)
+        if not var or self.sb.runtime_env().get("DJANGO_SETTINGS_MODULE"):
+            return {}
+        return {"DJANGO_SETTINGS_MODULE": var.default}
+
     # ------------------------------------------------------------------ start
     def check_start(self) -> CheckResult:
         entries = self.profile.entrypoints
         if not entries:
             return CheckResult(level=Level.START, status=Status.NA, summary="no runnable entrypoint detected")
-        entry = sorted(entries, key=lambda e: {"server": 0, "node": 1, "script": 2}.get(e["kind"], 3))[0]
+        entry = dict(sorted(entries, key=lambda e: {"server": 0, "node": 1, "script": 2}.get(e["kind"], 3))[0])
+        if entry.get("probe_port"):
+            # RepoDoctor picks the port for commands it builds: a free one, so parallel runs never answer each other.
+            free = _free_port()
+            entry["command"] = entry["command"].replace(str(entry["port"]), str(free))
+            entry["port"] = free
         probe = self._probe_path("start_probe.py", START_PROBE)
         wait = self.start_wait * (2 if entry["kind"] == "server" else 1)
         port = entry.get("port")
@@ -236,7 +308,10 @@ class VerificationLadder:
             return self._result(Level.START, Status.FAIL, "start probe crashed", res, entry=entry)
         details = {"entry": entry, **{k: v for k, v in data.items() if k != "output"}}
         log = data.get("output", "")
-        if data["http_status"]:
+        if data.get("port_in_use"):
+            status, summary = Status.FAIL, (f"not checked: port {port} is already in use by another process, so a reply "
+                                            "could not be attributed to this app")
+        elif data["http_status"]:
             status, summary = Status.PASS, f"`{entry['command']}` answered HTTP {data['http_status']} on :{port}"
         elif data["alive"] and not port:
             status, summary = Status.PASS, f"`{entry['command']}` running for {wait:.0f}s without crashing"
@@ -255,6 +330,14 @@ class VerificationLadder:
         db = self.profile.database
         if not db.detected:
             return CheckResult(level=Level.DATABASE, status=Status.NA, summary="no database usage detected")
+        var = next((e for e in self.profile.env_vars if e.name == db.url_env), None)
+        if not db.default_url and not (db.url_env and self.sb.runtime_env().get(db.url_env)) and (
+                var is None or var.has_default):
+            # The app builds its URL at runtime (f"sqlite:///{BASE_DIR}/app.db"): it has a database, but which one
+            # is not knowable without running it. Say so instead of failing it for a variable it does not need.
+            what = f"{db.url_env} defaults to a value computed in code" if var else "no database URL setting was found"
+            return CheckResult(level=Level.DATABASE, status=Status.NA,
+                               summary=f"not checked: {what}, so the database it connects to is unknown")
         (self.ws / ".repodoctor" / "db.json").write_text(db.model_dump_json(), encoding="utf-8")
         probe = self._probe_path("db_probe.py", DB_PROBE)
         res = self.sb.run(self.sb.in_project(
@@ -350,13 +433,42 @@ class VerificationLadder:
             return CheckResult(level=Level.DEPLOY, status=Status.NA, summary="no deployment configuration found")
         log = "\n".join(p["message"] for p in problems)
         if problems:
-            return CheckResult(level=Level.DEPLOY, status=Status.FAIL, summary=f"{len(problems)} deployment config problem(s)",
+            first = problems[0]["message"].splitlines()[0][:140]
+            more = f" (+{len(problems) - 1} more)" if len(problems) > 1 else ""
+            return CheckResult(level=Level.DEPLOY, status=Status.FAIL, summary=f"{first}{more}",
                                log_tail=log, details={"problems": problems, "checked": checked})
         return CheckResult(level=Level.DEPLOY, status=Status.PASS,
                            summary=f"validated {', '.join(checked)}", details={"checked": checked})
 
+    def _build_contexts(self, rel: str) -> list[Path]:
+        """Where `docker build` may run for this Dockerfile: the context docker-compose names for it, else its own
+        folder or the repository root (`docker build -f backend/Dockerfile .` is as common as `cd backend`)."""
+        out: list[Path] = []
+        try:
+            import yaml
+        except ImportError:
+            yaml = None
+        for f in self.profile.deploy_files:
+            if yaml is None or "compose" not in Path(f).name.lower():
+                continue
+            try:
+                data = yaml.safe_load((self.ws / f).read_text(encoding="utf-8", errors="replace")) or {}
+            except Exception:
+                continue
+            for svc in (data.get("services") or {}).values():
+                build = svc.get("build") if isinstance(svc, dict) else None
+                if not build:
+                    continue
+                ctx = build if isinstance(build, str) else build.get("context", ".")
+                dockerfile = "Dockerfile" if isinstance(build, str) else build.get("dockerfile", "Dockerfile")
+                base = (self.ws / f).parent / ctx
+                if (base / dockerfile).resolve() == (self.ws / rel).resolve():
+                    out.append(base)
+        return out or [(self.ws / rel).parent, self.ws]
+
     def _lint_dockerfile(self, path: Path, rel: str) -> list[dict]:
-        problems, ctx = [], path.parent
+        problems, contexts = [], self._build_contexts(rel)
+        ctx = contexts[0]
         lines = [l.strip() for l in path.read_text(encoding="utf-8", errors="replace").splitlines()]
         instrs = [l for l in lines if l and not l.startswith("#")]
         if not any(l.upper().startswith("FROM ") for l in instrs):
@@ -368,7 +480,7 @@ class VerificationLadder:
                 for src in args[:-1]:
                     if src.startswith(("http://", "https://", "$")):
                         continue
-                    if not glob.glob(str(ctx / src)):
+                    if not any(glob.glob(str(c / src)) for c in contexts):
                         problems.append({"file": rel, "line": i, "issue": "copy_missing", "ref": src, "dest": args[-1],
                                          "message": f"{rel}:{i} copies '{src}', which does not exist in the build context"})
             if up.startswith(("CMD", "ENTRYPOINT")):
@@ -376,7 +488,7 @@ class VerificationLadder:
                     if not (ctx / py).exists() and not glob.glob(str(ctx / "**" / py), recursive=True):
                         problems.append({"file": rel, "line": i, "issue": "cmd_missing", "ref": py,
                                          "message": f"{rel}:{i} starts '{py}', which does not exist"})
-        if not any(l.upper().startswith(("CMD", "ENTRYPOINT")) for l in instrs):
+        if not any(l.upper().startswith(("CMD", "ENTRYPOINT")) for l in instrs) and _final_base_needs_cmd(instrs):
             problems.append({"file": rel, "issue": "no_cmd", "message": f"{rel} has no CMD or ENTRYPOINT"})
         return problems
 

@@ -47,6 +47,11 @@ repodoctor serve                      # then: cd ../frontend && npm run dev
 - `test_*.py` files that are standalone scripts (own `__main__`, no pytest import) go to `profile.test_scripts` and
   are never handed to pytest (collecting them runs them).
 
+- Credibility audit on 17 real repos (`benchmarks/repos.audit.txt`, `docs/credibility-audit.md`): 1/17 → 16/17
+  correct verdicts, 0 false claims, 0 wrong edits. Regression tests in `tests/test_credibility.py`. Rules learned:
+  static undeclared imports never edit manifests; never swap a server DB for SQLite; machine gaps are
+  `data["environment"]`; "verified" needs start or tests, import-only is "verified importable, not run".
+
 ## Conventions
 - Never let repairs edit tests, conftest or CI. That is a core design principle.
 - Keep paths POSIX-style (`as_posix()`); quote shell args with `sandbox.quote()` (Windows uses cmd.exe).
