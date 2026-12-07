@@ -16,6 +16,7 @@ Design points:
 """
 from __future__ import annotations
 
+import shutil
 import subprocess
 from collections.abc import Callable
 from pathlib import Path
@@ -29,6 +30,7 @@ from ..models import (
     LEVEL_LABELS,
     ActionOutcome,
     Diagnosis,
+    FailureKind,
     Iteration,
     LadderResult,
     Level,
@@ -59,6 +61,51 @@ class AgentState(TypedDict, total=False):
 
 def _noop(event: str, data: dict[str, Any]) -> None:
     pass
+
+
+def describe_outcome(ladder: LadderResult, unresolved: list[Diagnosis]) -> str:
+    """The verdict in words: what was proven, what failed and why, what was not checked. Never more than the ladder showed.
+
+    Rungs that do not apply are named as such ("no tests") rather than counted as proven, and failures caused by the
+    machine (no database server running) are separated from failures of the code.
+    """
+    label = {lvl: LEVEL_LABELS[lvl].lower() for lvl in LADDER_ORDER}
+    passed = [label[c.level] for c in ladder.checks if c.status == Status.PASS]
+    not_applicable = [c for c in ladder.checks if c.status == Status.NA]
+    failed = [c for c in ladder.checks if c.status == Status.FAIL]
+    skipped = [label[c.level] for c in ladder.checks if c.status == Status.SKIP]
+    env = [d for d in unresolved if d.data.get("environment")]
+    na = "; ".join(f"{label[c.level]}: {c.summary}" for c in not_applicable)
+    if ladder.verified:
+        ran = {c.level for c in ladder.checks if c.status == Status.PASS} & {Level.START, Level.TESTS}
+        if not ran:
+            return (f"Verified importable, not run. Proven: {', '.join(passed)}; but nothing could be executed "
+                    f"({na}). Runtime behaviour is unproven.")
+        return (f"Verified runnable. Proven: {', '.join(passed)} ({ladder.scoreline()})."
+                + (f" Not applicable: {na}." if na else ""))
+    if ladder.all_green:
+        return ("Not proven: nothing could be run. No rung beyond installation applied "
+                f"({ladder.scoreline()}), so there is no evidence the project works.")
+    parts = [f"Not fully runnable. Proven: {', '.join(passed) or 'nothing'}."]
+    env_levels = {d.level for d in env}
+    code_failures = [c for c in failed if c.level not in env_levels]
+    if code_failures:
+        parts.append("Failing: " + "; ".join(f"{label[c.level]} ({c.summary})" for c in code_failures) + ".")
+    if env:
+        # "a running database server" (from a crash log) and "a running PostgreSQL server at localhost:5432"
+        # (from the database probe) are one missing server: keep the specific description.
+        specific = [d for d in env if d.kind != FailureKind.DB_UNREACHABLE or d.data.get("host")]
+        if any(d.kind == FailureKind.DB_UNREACHABLE for d in specific):
+            env = specific
+        reasons = list(dict.fromkeys(d.message for d in env))
+        blocked = [label[c.level] for c in failed if c.level in env_levels]
+        parts.append("Needs something this machine does not provide: " + "; ".join(reasons)
+                     + (f" (this blocks: {', '.join(blocked)})" if blocked else "") + ".")
+    if skipped:
+        parts.append(f"Not run, blocked by an earlier failure: {', '.join(skipped)}.")
+    if na:
+        parts.append(f"Not applicable: {na}.")
+    return " ".join(parts)
 
 
 class RepoDoctorAgent:
@@ -103,6 +150,14 @@ class RepoDoctorAgent:
         res = self.sandbox.setup()
         if not res.ok:
             raise RuntimeError(f"sandbox setup failed: {res.tail(20)}")
+        # The documented first step (`cp .env.example .env`), done here exactly as the clean room and the runbook
+        # do it: otherwise the loop fails on settings the clean room then finds, and the two verdicts disagree.
+        project = self.ws / self.profile.python_root
+        if (project / ".env.example").is_file() and not (project / ".env").exists():
+            shutil.copy2(project / ".env.example", project / ".env")
+            if self.profile.python_root:  # a local .env is never part of the patch (the root one is excluded already)
+                with open(self.ws / ".git" / "info" / "exclude", "a", encoding="utf-8") as fh:
+                    fh.write(f"/{self.profile.python_root}/.env\n")
         self.report = Report(run_id=self.run_id, repo=self.label, sandbox=self.sandbox.describe(),
                              profile=self.profile.model_copy(deep=True))  # snapshot before repairs mutate it
         self.executor = Executor(self.sandbox)
@@ -148,9 +203,19 @@ class RepoDoctorAgent:
         diags: list[Diagnosis] = []
         for check in failing:
             diags.extend(diagnose_check(check, self.profile))
+        # A database URL nobody set breaks the start and the tests before the database rung is ever "first"
+        # (fastapi-tdd-docker: the app's startup hook fails on DATABASE_URL=None). Provide it with the rest.
+        db = ladder.get(Level.DATABASE)
+        if first and first.level != Level.DATABASE and db and db.status == Status.FAIL:
+            diags.extend(d for d in diagnose_check(db, self.profile) if d.kind == FailureKind.MISSING_ENV_VAR)
+        # Static findings (an import no manifest declares) only become repairs once something fails because of them:
+        # the module then fails to import and the runtime diagnosis names it. On real repositories, editing manifests
+        # on static evidence alone added packages the project already had (starlette via fastapi, faiss via faiss-cpu)
+        # or the wrong project altogether. Node imports have no runtime probe, so they stay.
         if first and first.level in (Level.INSTALL, Level.IMPORT, Level.START, Level.TESTS):
             known = {d.subject for d in diags}
-            diags.extend(d for d in static_diagnoses(self.profile) if d.subject not in known)
+            diags.extend(d for d in static_diagnoses(self.profile)
+                         if d.subject not in known and d.kind != FailureKind.UNDECLARED_IMPORT)
         for d in diags:
             self.emit("diagnosis", d.model_dump(mode="json"))
         return {"diagnoses": diags}
@@ -244,17 +309,7 @@ class RepoDoctorAgent:
         r.verified_success = ladder.verified
         r.claimed_success = ladder.verified  # RepoDoctor only claims what the ladder proved
         top = ladder.proven_level
-        if ladder.verified:
-            r.claim = (f"Verified runnable: {ladder.passed}/{ladder.applicable} applicable rungs pass "
-                       f"({ladder.scoreline()}).")
-        elif ladder.all_green:
-            r.claim = ("Not proven: nothing could be run. No rung beyond installation applied "
-                       f"({ladder.scoreline()}), so there is no evidence the project works.")
-        else:
-            reached = LEVEL_LABELS[LADDER_ORDER[top - 1]] if top else "nothing"
-            blocked = LEVEL_LABELS[LADDER_ORDER[top]] if top < len(LADDER_ORDER) else ""
-            r.claim = (f"Not fully runnable. Proven up to rung {top}/6 ({reached}); blocked at '{blocked}'. "
-                       f"{len(r.unresolved)} unresolved issue(s).")
+        r.claim = describe_outcome(ladder, r.unresolved)
         r.llm_calls = self.llm.calls
         r.finished_at = utcnow()
         self._write_outputs()

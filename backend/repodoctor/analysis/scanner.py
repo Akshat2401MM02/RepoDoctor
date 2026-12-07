@@ -8,18 +8,20 @@ module dependency graph that the dashboard renders.
 from __future__ import annotations
 
 import ast
+import json
 import re
 import sys
 from pathlib import Path
 
 from ..models import DatabaseInfo, EnvVar, GraphEdge, GraphNode, RepoProfile
-from .import_map import HARNESS_PROVIDED, REMOVED_STDLIB, normalize, package_for_import
+from .import_map import HARNESS_PROVIDED, REMOVED_STDLIB, declared_provider, import_key, package_for_import
 from .manifests import (
     find_python_root,
     parse_package_json,
     parse_pyproject,
     parse_requirements,
     parse_setup_py,
+    requested_extras,
     requirements_files,
 )
 
@@ -35,6 +37,7 @@ DB_DRIVERS = {
     "pymongo": "mongodb", "motor": "mongodb", "peewee": "peewee", "databases": "databases",
     "redis": "redis",
 }
+APP_FACTORIES = ("create_app", "make_app", "get_app", "get_application", "create_application", "build_app", "init_app")
 SERVER_HINTS = ("flask", "fastapi", "uvicorn", "django", "aiohttp", "http.server", "socketserver", "tornado", "starlette")
 NODE_BUILTINS = {
     "assert", "buffer", "child_process", "cluster", "crypto", "dgram", "dns", "events", "fs", "http",
@@ -166,13 +169,20 @@ class _PyVisitor(ast.NodeVisitor):
 
     # -- misc ------------------------------------------------------------------
     def visit_Assign(self, node: ast.Assign) -> None:
-        if isinstance(node.value, ast.Call):
+        # Only a module-level name is something `uvicorn mod:var` can load: `application = FastAPI()` inside
+        # get_application() is a local (fastapi-realworld).
+        if isinstance(node.value, ast.Call) and not getattr(self, "_fn_depth", 0):
             fn = node.value.func
             fname = fn.attr if isinstance(fn, ast.Attribute) else getattr(fn, "id", "")
             if fname in ("FastAPI", "Flask", "Starlette", "Quart", "Sanic"):
                 for t in node.targets:
                     if isinstance(t, ast.Name):
                         self.app_objects.append((t.id, fname.lower()))
+            elif fname in APP_FACTORIES:
+                # `app = create_app()` in wsgi.py: the application factory pattern (Flask docs, FastAPI templates).
+                for t in node.targets:
+                    if isinstance(t, ast.Name):
+                        self.app_objects.append((t.id, "factory"))
         for t in node.targets:
             if isinstance(t, ast.Name) and t.id == "__tablename__" and isinstance(node.value, ast.Constant):
                 self.tablenames.append(str(node.value.value))
@@ -180,10 +190,52 @@ class _PyVisitor(ast.NodeVisitor):
                 self.ports.append(node.value.value)
         self.generic_visit(node)
 
+    def visit_ClassDef(self, node: ast.ClassDef) -> None:
+        # pydantic-settings: every field of a BaseSettings class is read from the environment (case-insensitive,
+        # with the class's env_prefix). FastAPI projects declare DATABASE_URL this way far more than with os.getenv.
+        bases = {b.attr if isinstance(b, ast.Attribute) else getattr(b, "id", "") for b in node.bases}
+        if any(b.endswith("BaseSettings") for b in bases):
+            prefix = ""
+            for stmt in node.body:
+                cfg = None
+                if isinstance(stmt, ast.Assign) and any(getattr(t, "id", "") == "model_config" for t in stmt.targets):
+                    cfg = stmt.value
+                if isinstance(cfg, ast.Call):
+                    for kw in cfg.keywords:
+                        if kw.arg == "env_prefix" and isinstance(kw.value, ast.Constant):
+                            prefix = str(kw.value.value)
+                elif isinstance(cfg, ast.Dict):
+                    for k, v in zip(cfg.keys, cfg.values, strict=False):
+                        if isinstance(k, ast.Constant) and k.value == "env_prefix" and isinstance(v, ast.Constant):
+                            prefix = str(v.value)
+                if isinstance(stmt, ast.ClassDef) and stmt.name == "Config":
+                    for inner in stmt.body:
+                        if isinstance(inner, ast.Assign) and any(getattr(t, "id", "") == "env_prefix" for t in inner.targets) \
+                                and isinstance(inner.value, ast.Constant):
+                            prefix = str(inner.value.value)
+            for stmt in node.body:
+                if not (isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name)):
+                    continue
+                name = stmt.target.id
+                if name.startswith("_") or name == "model_config":
+                    continue
+                value = stmt.value
+                if isinstance(value, ast.Call) and getattr(value.func, "id", getattr(value.func, "attr", "")) == "Field":
+                    value = value.args[0] if value.args else next(
+                        (k.value for k in value.keywords if k.arg in ("default", "default_factory")), None)
+                    if isinstance(value, ast.Constant) and value.value is Ellipsis:
+                        value = None
+                self._record_env(f"{prefix}{name}".upper(), value, value is not None)
+        self.generic_visit(node)
+
     def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
         if node.name.startswith("test"):
             self.test_count += 1
-        self.generic_visit(node)
+        self._fn_depth = getattr(self, "_fn_depth", 0) + 1
+        try:
+            self.generic_visit(node)
+        finally:
+            self._fn_depth -= 1
 
     visit_AsyncFunctionDef = visit_FunctionDef  # type: ignore[assignment]
 
@@ -272,7 +324,9 @@ def scan_repository(root: Path) -> RepoProfile:
     profile.python_requires = _python_requires(pr, None) or _python_requires(root, pyproject_req)
 
     # ---------------------------------------------------------- python modules
-    source_roots = [prel / "src"] if (pr / "src").is_dir() else ([prel] if python_root else [])
+    # src/ is a source root (src layout) unless it is itself a package: `from src.utils import x` with src/__init__.py.
+    src_layout = (pr / "src").is_dir() and not (pr / "src" / "__init__.py").exists()
+    source_roots = [prel / "src"] if src_layout else ([prel] if python_root else [])
     local_top: set[str] = set()
     for p, rel in py_files:
         mod = _module_name(rel, source_roots)
@@ -298,6 +352,7 @@ def scan_repository(root: Path) -> RepoProfile:
     tablenames: list[str] = []
     loc = 0
 
+    main_scripts: set[str] = set()
     for p, rel in py_files:
         text = p.read_text(encoding="utf-8", errors="replace")
         loc += text.count("\n")
@@ -312,6 +367,8 @@ def scan_repository(root: Path) -> RepoProfile:
         is_test = _is_test_file(rel) and in_project(rel) is not None  # pytest runs from the project folder
         if is_test and _is_test_script(rel, v):
             profile.test_scripts.append(rel.as_posix())
+            if v.has_main_guard:
+                main_scripts.add(rel.as_posix())
         elif is_test:
             profile.test_files.append(rel.as_posix())
             profile.static_test_count += v.test_count
@@ -334,29 +391,38 @@ def scan_repository(root: Path) -> RepoProfile:
                 continue
             if top in HARNESS_PROVIDED and top != "setuptools":
                 continue
-            third_party.setdefault(top, set()).add(rel.as_posix())
+            third_party.setdefault(import_key(imp), set()).add(rel.as_posix())
         # Removed-stdlib imports (e.g. distutils on 3.12+) need a shim package.
         for imp, level in v.imports:
             top = imp.split(".")[0] if imp else ""
             if not level and top in REMOVED_STDLIB and sys.version_info >= tuple(int(x) for x in REMOVED_STDLIB[top].split(".")):
                 third_party.setdefault(top, set()).add(rel.as_posix())
 
+    # `from google import genai` records both `google` and `google.genai`: keep only the specific one.
+    for key in [k for k in third_party if "." in k]:
+        parent = key.rsplit(".", 1)[0]
+        while parent:
+            third_party.pop(parent, None)
+            parent = parent.rsplit(".", 1)[0] if "." in parent else ""
+    # Standalone test scripts (own __main__) are never run (see test_scripts): what only they import is not needed.
+    for key in [k for k, used_in in third_party.items() if used_in <= main_scripts]:
+        del third_party[key]
+
     profile.loc = loc
     profile.local_modules = sorted(module_info)
     profile.used_imports = sorted(third_party)
 
-    declared_norm = set(declared)
     profile.declared_deps = declared
+    extras = requested_extras([root / m for m in profile.manifests])
     for imp in sorted(third_party):
-        pkg = package_for_import(imp)
-        if normalize(pkg) not in declared_norm and normalize(imp) not in declared_norm:
-            profile.undeclared_imports[imp] = pkg
+        if not declared_provider(imp, declared, extras):
+            profile.undeclared_imports[imp] = package_for_import(imp)
 
     # Modules safe to import in the IMPORT probe (no top-level side effects).
     skip_names = {"setup", "conftest", "manage", "noxfile", "fabfile"}
     for mod, (rel, v) in sorted(module_info.items()):
         sub = in_project(rel)
-        if sub is None or _is_test_file(rel) or rel.name.removesuffix(".py") in skip_names:
+        if not mod or sub is None or _is_test_file(rel) or rel.name.removesuffix(".py") in skip_names:
             continue  # only code inside the project folder is importable from where it runs
         if sub.parts and sub.parts[0] in ("scripts", "migrations", "alembic", "docs", "examples", "tools"):
             continue
@@ -396,7 +462,10 @@ def scan_repository(root: Path) -> RepoProfile:
 
     # --------------------------------------------------------------- database
     db = DatabaseInfo()
-    url_var = next((e for e in profile.env_vars if re.search(r"(DATABASE|DB)_?(URL|URI|PATH)", e.name)), None)
+    # VECTOR_DB_PATH / CHROMA_DB_PATH name a vector-store folder (PDF-GPT), not a database server to connect to.
+    url_var = next((e for e in profile.env_vars if re.search(r"(DATABASE|DB)_?(URL|URI|PATH)", e.name)
+                    and not re.search(r"VECTOR|FAISS|CHROMA|QDRANT|PINECONE|MILVUS|WEAVIATE|LANCE|EMBED|INDEX", e.name)),
+                   None)
     if db_drivers - {"redis"} or url_var:
         db.detected = True
         db.drivers = sorted(DB_DRIVERS[d] for d in db_drivers if d != "redis")
@@ -410,7 +479,7 @@ def scan_repository(root: Path) -> RepoProfile:
         if sql_files and not db.migration_tool:
             db.migration_tool = "sql"
             db.migration_files = sorted(r.as_posix() for r in sql_files)
-        init_scripts = [rel for p, rel in py_files if re.search(r"(init_db|migrate|create_tables|setup_db)", rel.name)]
+        init_scripts = [rel for p, rel in py_files if re.search(r"(init_db|create_db|migrate|create_tables|setup_db)", rel.name)]
         if init_scripts and not db.migration_tool:
             db.migration_tool = "script"
             db.migration_files = [r.as_posix() for r in init_scripts]
@@ -431,7 +500,11 @@ def scan_repository(root: Path) -> RepoProfile:
             if m := DECLARED_PORT_RE.search(p.read_text(encoding="utf-8", errors="replace")):
                 declared_port = int(m.group(1))
                 break
-    for mod, (rel, v) in sorted(module_info.items(), key=lambda kv: (kv[1][0].name not in candidates, len(kv[1][0].parts))):
+    def entry_rank(kv):
+        rel, v = kv[1]
+        special = rel.name == "manage.py" or any(i.split(".")[0] == "streamlit" for i, _ in v.imports)
+        return (not special and rel.name not in candidates, rel.name not in candidates, len(rel.parts))
+    for mod, (rel, v) in sorted(module_info.items(), key=entry_rank):
         sub = in_project(rel)
         if sub is None or _is_test_file(rel) or sub.parts[0] in ("scripts", "migrations", "tests"):
             continue
@@ -444,10 +517,27 @@ def scan_repository(root: Path) -> RepoProfile:
         global_port = str(env.get("PORT", {}).get("default") or "")
         if port is None and is_server and global_port.isdigit():
             port = int(global_port)  # PORT read in a settings module elsewhere
-        if v.has_main_guard and (rel.name in candidates or is_server) and len(sub.parts) <= 2:
-            entry = {"file": rel.as_posix(), "command": f"python {sub.as_posix()}", "kind": "server" if is_server else "script", "port": port}
+        if "streamlit" in {i.split(".")[0] for i in imports} and len(sub.parts) <= 2:
+            # A Streamlit app is a script run by `streamlit run`; importing it or `python app.py` does not serve it.
+            entry = {"file": rel.as_posix(), "kind": "server", "port": 8765, "probe_port": True, "needs": "streamlit",
+                     "command": f"python -m streamlit run {sub.as_posix()} --server.headless true --server.port 8765 "
+                                "--browser.gatherUsageStats false"}
+        elif rel.name == "manage.py" and "django" in {i.split(".")[0] for i in imports} and len(sub.parts) <= 2:
+            entry = {"file": rel.as_posix(), "kind": "server", "port": 8765, "probe_port": True,
+                     "command": f"python {sub.as_posix()} runserver 127.0.0.1:8765 --noreload"}
+        elif v.has_main_guard and (rel.name in candidates or is_server) and len(sub.parts) <= 2 and not (
+                v.app_objects and v.app_objects[0][1] != "factory" and rel.name in candidates):
+            # A script inside a package (project/app.py doing `from project import models`) only runs as a module.
+            in_package = len(sub.parts) > 1 and (pr / sub.parent / "__init__.py").exists()
+            run = f"python -m {'.'.join(sub.with_suffix('').parts)}" if in_package else f"python {sub.as_posix()}"
+            entry = {"file": rel.as_posix(), "command": run, "kind": "server" if is_server else "script", "port": port}
         elif v.app_objects and rel.name in candidates:
             var, fw = v.app_objects[0]
+            if fw == "factory":
+                used = {i.split(".")[0] for i in profile.used_imports}
+                fw = "fastapi" if used & {"fastapi", "starlette"} else "flask" if used & {"flask", "quart"} else ""
+                if not fw:
+                    continue
             # 8765 is the port RepoDoctor itself starts the app on to probe it, not the app's own port.
             if fw in ("fastapi", "starlette"):
                 entry = {"file": rel.as_posix(), "command": f"python -m uvicorn {mod}:{var} --host 127.0.0.1 --port 8765",
@@ -463,6 +553,32 @@ def scan_repository(root: Path) -> RepoProfile:
             app_port = declared_port if entry.get("probe_port") else entry.get("port")
             if app_port:
                 profile.service_ports.setdefault("backend", app_port)
+    if not any(e["kind"] == "server" for e in profile.entrypoints):
+        # The author's own start command: `gunicorn microblog:app` in a Procfile or boot script, FLASK_APP in .flaskenv.
+        target = None
+        for p, rel in files:
+            if in_project(rel) is None or not (rel.name.lower() in ("procfile", ".flaskenv", ".env.example")
+                                               or rel.name.lower().startswith("dockerfile") or rel.suffix == ".sh"):
+                continue
+            text = p.read_text(encoding="utf-8", errors="replace")
+            m = re.search(r"\b(gunicorn|uvicorn|hypercorn|waitress-serve)\b[^\n]*?\s([A-Za-z_][\w.]*):([A-Za-z_]\w*)\b", text)
+            if m:
+                target = (m.group(2), m.group(3), m.group(1), rel)
+                break
+            m = re.search(r"^\s*FLASK_APP\s*=\s*['\"]?([\w./]+?)(?:\.py)?(?::(\w+))?['\"]?\s*$", text, re.M)
+            if m:
+                target = (m.group(1).replace("/", "."), m.group(2) or "app", "flask", rel)
+                break
+        if target:
+            mod, var, server, rel = target
+            src = pr / Path(*mod.split("."))
+            if src.with_suffix(".py").exists() or (src / "__init__.py").exists():
+                used = {i.split(".")[0] for i in profile.used_imports}
+                asgi = server in ("uvicorn", "hypercorn") or bool(used & {"fastapi", "starlette"})
+                cmd = (f"python -m uvicorn {mod}:{var} --host 127.0.0.1 --port 8765" if asgi
+                       else f"python -m flask --app {mod}:{var} run --port 8765")
+                profile.entrypoints.append({"file": rel.as_posix(), "command": cmd, "kind": "server", "port": 8765,
+                                            "probe_port": True, "declared_by": rel.as_posix()})
     if pkg_json:
         scripts = pkg_json.get("scripts") or {}
         if "start" in scripts:
@@ -476,11 +592,31 @@ def scan_repository(root: Path) -> RepoProfile:
     # Node imports / undeclared node deps
     if pkg_json:
         node_declared = set(pkg_json.get("dependencies") or {}) | set(pkg_json.get("devDependencies") or {})
+        # Workspaces (npm/yarn/pnpm/bun) declare dependencies in each member's own package.json.
+        for member in root.glob("**/package.json"):
+            if "node_modules" in member.parts or member == root / "package.json":
+                continue
+            try:
+                data = json.loads(member.read_text(encoding="utf-8", errors="replace"))
+            except ValueError:
+                continue
+            for key in ("dependencies", "devDependencies", "peerDependencies", "optionalDependencies"):
+                node_declared |= set(data.get(key) or {})
+        # Path aliases (tsconfig/jsconfig "paths", the "@/" and "~/" conventions) name local files, not npm packages.
+        aliases = {"@/", "~/", "#"}
+        for cfg in [*root.glob("**/tsconfig*.json"), *root.glob("**/jsconfig*.json")]:
+            if "node_modules" in cfg.parts:
+                continue
+            for key in re.findall(r'"([^"]+?)\*?"\s*:\s*\[', cfg.read_text(encoding="utf-8", errors="replace")):
+                if key not in ("lib", "types", "include", "exclude", "files", "references", "rootDirs", "typeRoots"):
+                    aliases.add(key.rstrip("*"))
         req_re = re.compile(r"""(?:require\(\s*|from\s+|import\s+)['"]([^'"./][^'"]*)['"]""")
         for p, rel in files:
             if p.suffix in (".js", ".mjs", ".cjs", ".ts", ".jsx", ".tsx"):
                 for m in req_re.finditer(p.read_text(encoding="utf-8", errors="replace")):
                     spec = m.group(1).removeprefix("node:")
+                    if any(spec.startswith(a) for a in aliases if a):
+                        continue
                     name = "/".join(spec.split("/")[:2]) if spec.startswith("@") else spec.split("/")[0]
                     if name in NODE_BUILTINS:
                         continue

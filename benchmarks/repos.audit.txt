@@ -1,0 +1,22 @@
+# Credibility audit corpus: 17 real repositories, pinned to the commits audited on 2026-12-07.
+# See docs/credibility-audit.md. Run with:
+#   repodoctor bench --repos ../benchmarks/repos.audit.txt
+# One repository per line: <url> [ref]
+
+https://github.com/ayushkumar9122006/Quizee                    330ff7067f2e54306ae736cc272ac5f21caa3fe3
+https://github.com/ayushkumar9122006/PDF-GPT                   70783ebc789737abf9b01741e894d4c0857b4a59
+https://github.com/ayushkumar9122006/campus-grid-backend       7dfc26494fcbbf77b8d357ca7b3237ba88f76637
+https://github.com/ayushkumar9122006/streamline-chat-backend   550e85b958fbf2e0de550bc4489b2d92b31ae95a
+https://github.com/ayushkumar9122006/ingestify-async-backend   194f9a4fc47383fcebc02202ca13e6b7453d5c61
+https://github.com/ayushkumar9122006/Context-Compression-for-AI-Agents 6e092184348ffb1e02d4992bb91a83145d58c1b0
+https://github.com/miguelgrinberg/microblog                    a975ef64864354867c88e0ed3a17ba7d17dca752
+https://github.com/fastapi/full-stack-fastapi-template         a79cf1cd4c4b3884b24a9361844726736ae423fb
+https://github.com/nsidnev/fastapi-realworld-example-app       029eb7781c60d5f563ee8990a0cbfb79b244538c
+https://github.com/gothinkster/flask-realworld-example-app     4b95fb2227dfeb5dd1a45d89b2bf48630b93fd28
+https://github.com/wsvincent/djangox                           063b54bd740750d5a46e2ede6c207eb93bd6e667
+https://github.com/streamlit/demo-uber-nyc-pickups             62fa70f59da265450b97429e9bfae99b85bcacdd
+https://github.com/hackersandslackers/flask-blueprint-tutorial 468023f8f438088b5ffa7b61c9e4d8e87e35d6aa
+https://github.com/testdrivenio/fastapi-tdd-docker             16433b6621e9afd801de8eba9738a6bfefb1f601
+https://github.com/alirezamika/autoscraper                     68a818158c673bf320a8569da10a8b979c1d23fe
+https://github.com/krishnaik06/mlproject                       b1e1d1422b390eadcccaf81e53d061ddb658c1bd
+https://github.com/mjhea0/flaskr-tdd                           305122f48823d98fd7fe8de989af2821b3c5d46d

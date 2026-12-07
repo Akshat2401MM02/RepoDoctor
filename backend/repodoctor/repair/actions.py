@@ -62,6 +62,12 @@ def _add_requirement(path: Path, package: str, spec: str = "") -> None:
     if path.name == "pyproject.toml":
         text = path.read_text(encoding="utf-8", errors="replace")
         m = re.search(r"(^dependencies\s*=\s*\[)(.*?)(\])", text, re.S | re.M)
+        poetry = re.search(r"^\[tool\.poetry\.dependencies\]\s*\n", text, re.M)
+        if not m and poetry:
+            pspec = spec.lstrip("=") if spec.startswith("==") else (spec or "*")
+            entry = f'{package} = "{pspec}"\n'
+            path.write_text(text[: poetry.end()] + entry + text[poetry.end():], encoding="utf-8")
+            return
         if not m:
             raise ValueError("pyproject.toml has no [project] dependencies array")
         body = m.group(2).rstrip()
@@ -88,6 +94,17 @@ def _set_requirement(path: Path, package: str, spec: str | None) -> bool:
                 return "" if spec is None else f'{m.group(1)}{parsed[0]}{spec}{m.group(3)}'
             return m.group(0)
         text = re.sub(r'(["\'])([^"\']+)(["\'])', repl, text)
+        if not found:  # Poetry: `name = "^1.2"` or `name = { version = "^1.2", extras = [...] }`
+            def poetry_repl(m: re.Match) -> str:
+                nonlocal found
+                if normalize(m.group(1)) != normalize(package):
+                    return m.group(0)
+                found = True
+                version = "*" if spec is None else spec.removeprefix("==")
+                if m.group(2).startswith("{"):
+                    return f'{m.group(1)} = ' + re.sub(r'version\s*=\s*"[^"]*"', f'version = "{version}"', m.group(2))
+                return f'{m.group(1)} = "{version}"'
+            text = re.sub(r'^([A-Za-z0-9][\w.-]*)\s*=\s*("[^"\n]*"|\{[^}\n]*\})', poetry_repl, text, flags=re.M)
         path.write_text(text, encoding="utf-8")
         return found
     out = []

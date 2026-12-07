@@ -12,7 +12,7 @@ from pathlib import Path
 
 from packaging.version import InvalidVersion, Version
 
-from ..analysis.import_map import normalize, package_for_import
+from ..analysis.import_map import declared_provider, normalize, package_for_import
 from ..analysis.manifests import parse_requirement, requirement_kind, requirements_files
 from ..models import Diagnosis, FailureKind, RepairAction, RepoProfile
 from ..sandbox.base import Sandbox, load_dotenv
@@ -29,7 +29,8 @@ def _primary_manifest(ws: Path, project: str = "") -> str:
     main = next((r for r in reqs if r.name == "requirements.txt"), None)
     if main:
         return main.relative_to(ws).as_posix()
-    if (pr / "pyproject.toml").exists() and re.search(r"^dependencies\s*=", (pr / "pyproject.toml").read_text(encoding="utf-8", errors="replace"), re.M):
+    if (pr / "pyproject.toml").exists() and re.search(r"^dependencies\s*=|^\[tool\.poetry\.dependencies\]",
+                                                    (pr / "pyproject.toml").read_text(encoding="utf-8", errors="replace"), re.M):
         return (Path(project) / "pyproject.toml").as_posix()
     # Only a file the install step actually uses (never docs/build/typing locks).
     prod = [r for r in reqs if requirement_kind(r) == "runtime"]
@@ -62,19 +63,62 @@ def _latest_stable(versions: list[str]) -> str | None:
     return str(max(good)) if good else None
 
 
+def _nearest_stable(versions: list[str]) -> str | None:
+    good = []
+    for v in versions:
+        try:
+            pv = Version(v)
+        except InvalidVersion:
+            continue
+        if not pv.is_prerelease and not pv.is_devrelease:
+            good.append(pv)
+    return str(min(good)) if good else None
+
+
+SERVER_DEPS = {
+    "postgres": ("psycopg2", "psycopg2-binary", "psycopg", "asyncpg", "pg8000", "psycopg-binary"),
+    "mysql": ("pymysql", "mysqlclient", "aiomysql", "asyncmy", "mysql-connector-python"),
+    "mongodb": ("pymongo", "motor", "mongoengine", "beanie"),
+}
+
+
+def database_server(profile: RepoProfile) -> str | None:
+    """The database server a project is built for, from its default URL, drivers, settings and dependencies."""
+    url = (profile.database.default_url or "").lower()
+    for server, schemes in (("postgres", ("postgres",)), ("mysql", ("mysql", "mariadb")), ("mongodb", ("mongodb",))):
+        if url.startswith(schemes):
+            return server
+    if url.startswith("sqlite"):
+        return None
+    drivers = set(profile.database.drivers)
+    for server in ("postgres", "mysql", "mongodb"):
+        if server in drivers:
+            return server
+    names = {e.name for e in profile.env_vars}
+    if any(x.startswith(("POSTGRES_", "PG")) for x in names):
+        return "postgres"
+    if any(x.startswith("MYSQL_") for x in names):
+        return "mysql"
+    declared = {normalize(d) for d in profile.declared_deps}
+    for server, deps in SERVER_DEPS.items():
+        if declared & set(deps):
+            return server
+    return None
+
+
 def infer_env_value(name: str, profile: RepoProfile, example: bool = False) -> tuple[str, bool]:
     """Returns (value, needs_real_value)."""
     n = name.upper()
     if re.search(r"(DATABASE|DB)_?(URL|URI)", n):
-        drivers = set(profile.database.drivers)
-        if drivers & {"sqlite", "sqlalchemy", "peewee", "databases"} or not drivers:
-            return "sqlite:///./app.db", False
-        if "postgres" in drivers:
+        # Never swap a PostgreSQL/MySQL project onto SQLite: that "verifies" a database the project does not use.
+        server = database_server(profile)
+        if server == "postgres":
             return "postgresql://postgres:postgres@localhost:5432/app", False
-        if "mysql" in drivers:
+        if server == "mysql":
             return "mysql://root:root@localhost:3306/app", False
-        if "mongodb" in drivers:
+        if server == "mongodb":
             return "mongodb://localhost:27017/app", False
+        return "sqlite:///./app.db", False
     if re.search(r"(DATABASE|DB)_?PATH", n):
         return "./app.db", False
     if "REDIS" in n:
@@ -100,6 +144,30 @@ def infer_env_value(name: str, profile: RepoProfile, example: bool = False) -> t
     if n.endswith(("_DIR", "_PATH")):
         return "./data", False
     return "changeme", True
+
+
+def author_env_values(ws: Path) -> dict[str, str]:
+    """Values the repository's own CI sets for its variables (`-e DATABASE_URL=sqlite://sqlite.db`, `env:` maps).
+
+    The author ran the project with these, so they beat a guessed value. Values pointing at a host other than
+    this machine (a compose service such as `web-db`) or using CI expressions are skipped.
+    """
+    out: dict[str, str] = {}
+    files = sorted((ws / ".github" / "workflows").glob("*.y*ml")) + [ws / ".gitlab-ci.yml"]
+    for f in files:
+        try:
+            text = f.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for m in re.finditer(r"(?:^|[\s-])([A-Z][A-Z0-9_]{2,})(?:=|: )['\"]?([^\s'\"\\]+)", text, re.M):
+            name, value = m.group(1), m.group(2)
+            if "${" in value or "$(" in value or name in out:
+                continue
+            host = re.match(r"\w+://(?:[^@/]*@)?([^:/]*)", value)
+            if host and not value.startswith("sqlite") and host.group(1) and host.group(1) not in ("localhost", "127.0.0.1", "0.0.0.0"):
+                continue
+            out[name] = value
+    return out
 
 
 class RuleEngine:
@@ -142,6 +210,8 @@ class RuleEngine:
             return None
         if _manifest_declaring(self.ws, pkg, self.project):
             return None  # declared but still missing: install failed -> other rules handle it
+        if d.subject and declared_provider(d.subject, self.profile.declared_deps):
+            return None  # faiss-cpu provides faiss: adding the `faiss` project would be wrong
         manifest = _primary_manifest(self.ws, self.project)
         mapped = "" if normalize(pkg) == normalize(d.subject or "") else f" (import name '{d.subject}' ships in the '{pkg}' distribution)"
         return RepairAction(
@@ -154,9 +224,23 @@ class RuleEngine:
 
     def fix_no_matching_version(self, d: Diagnosis) -> RepairAction | None:
         pkg = d.subject
+        if d.data.get("pin_predates_python"):
+            # The pinned release exists, only not for this interpreter: run it where it does, changing no file.
+            action = self._switch_to_older_python(f"{pkg}{d.data.get('spec') or ''} has no release for Python {{cur}}", d)
+            if action:
+                return action
         manifest = _manifest_declaring(self.ws, pkg, self.project)
         if not manifest:
             return None
+        if d.data.get("pin_predates_python"):
+            nearest = _nearest_stable(d.data.get("available", []))
+            if nearest:
+                return RepairAction(
+                    kind="relax_pin", title=f"Repin {pkg}{d.data.get('spec') or ''} → {pkg}=={nearest}",
+                    rationale=f"{d.message}. {nearest} is the closest release this Python can install, the smallest "
+                              "change from the pin (no older interpreter is available to keep it as is).",
+                    file_edits=[{"op": "set_requirement", "path": manifest, "package": pkg, "spec": f"=={nearest}"}],
+                    confidence=0.7)
         latest = _latest_stable(d.data.get("available", []))
         spec = f"=={latest}" if latest else None
         why = f"the newest stable release is {latest}" if latest else "the index lists no usable releases for the pin"
@@ -198,8 +282,51 @@ class RuleEngine:
                 return cur, target
         return None
 
+    def _switch_to_older_python(self, why: str, d: Diagnosis) -> RepairAction | None:
+        older = self._older_python()
+        if not older:
+            return None
+        cur, target = older
+        return RepairAction(
+            kind="switch_python", title=f"Run on Python {target}: {why.format(cur=cur)}",
+            rationale=f"{d.message}. Python {target} is installed and allowed by the repository; its pinned "
+                      "versions install there unchanged, so no file needs editing.",
+            sandbox_changes={"python": target}, confidence=0.75)
+
+    def fix_packaging_invalid(self, d: Diagnosis) -> RepairAction | None:
+        pyproject = Path(self.project) / "pyproject.toml"
+        text = (self.ws / pyproject).read_text(encoding="utf-8", errors="replace") if (self.ws / pyproject).exists() else ""
+        if not text or "[tool.setuptools" in text:
+            return None  # an existing setuptools section is the author's choice: do not second-guess it
+        skip = {"migrations", "alembic", "tests", "test", "docs", "doc", "scripts", "examples", "tools", "benchmarks"}
+        ship = [p for p in d.data.get("packages", []) if p not in skip]
+        if not ship:
+            return None
+        include = ", ".join(f'"{p}*"' for p in ship)
+        return RepairAction(
+            kind="fix_packaging", title=f"Tell setuptools which package to build ({', '.join(ship)})",
+            rationale=f"{d.message}. Listing the application package lets `pip install .` (and Docker builds that run "
+                      f"it) succeed; {', '.join(sorted(set(d.data.get('packages', [])) - set(ship))) or 'nothing'} stays out.",
+            file_edits=[{"op": "append", "path": pyproject.as_posix(),
+                         "content": f"\n[tool.setuptools.packages.find]\ninclude = [{include}]\n"}],
+            confidence=0.8)
+
     def fix_python_version(self, d: Diagnosis) -> RepairAction | None:
         top = d.subject or ""
+        if d.data.get("reason") == "no_wheel":
+            action = self._switch_to_older_python(f"{top} does not build on Python {{cur}}", d)
+            if action:
+                return action
+            m = re.fullmatch(r"==\s*([\w.]+)", (d.data.get("spec") or "").strip())
+            manifest = _manifest_declaring(self.ws, top, self.project)
+            if m and manifest:
+                return RepairAction(
+                    kind="relax_pin", title=f"Allow {top} newer than {m.group(1)} (no wheel for this Python)",
+                    rationale=f"{d.message}, and no older interpreter is available. A newer release ships wheels for "
+                              "this Python.",
+                    file_edits=[{"op": "set_requirement", "path": manifest, "package": top, "spec": f">={m.group(1)}"}],
+                    confidence=0.6)
+            return None
         if d.data.get("reason") == "package_too_old":
             # Prefer an older interpreter: it keeps the repository's pins exactly as released.
             older = self._older_python()
@@ -233,6 +360,20 @@ class RuleEngine:
                 kind="add_dependency", title=f"Add {pkg} to provide the removed '{top}' module",
                 rationale=f"{d.message}. `{pkg}` provides a compatible implementation on modern Python.",
                 file_edits=[{"op": "add_requirement", "path": _primary_manifest(self.ws, self.project), "package": pkg}], confidence=0.75)
+        if d.data.get("required") and self.sb.kind != "docker":
+            from packaging.specifiers import InvalidSpecifier, SpecifierSet
+            try:
+                allowed = SpecifierSet(d.data["required"])
+            except InvalidSpecifier:
+                return None
+            target = next((f"3.{m}" for m in range(20, 7, -1)
+                           if allowed.contains(f"3.{m}.0") and self.sb.can_switch_python(f"3.{m}")), None)
+            if target:
+                return RepairAction(
+                    kind="switch_python", title=f"Run on Python {target} as the project requires ({d.data['required']})",
+                    rationale=f"The project declares requires-python {d.data['required']}; Python {target} is installed.",
+                    sandbox_changes={"python": target}, confidence=0.85)
+            return None
         if d.data.get("required") and self.sb.kind == "docker":
             return RepairAction(
                 kind="switch_python", title=f"Switch interpreter to satisfy Python {d.data['required']}",
@@ -261,9 +402,11 @@ class RuleEngine:
         if not missing:
             return None
         env_lines, example_lines, placeholders = [], [], []
+        author = author_env_values(self.ws)
+        from_ci = [n for n in missing if n in author and n not in example]
         for n in missing:
-            val, needs_real = infer_env_value(n, self.profile)
-            ex_val = example.get(n) or infer_env_value(n, self.profile, example=True)[0]
+            val, needs_real = (author[n], False) if n in author else infer_env_value(n, self.profile)
+            ex_val = example.get(n) or author.get(n) or infer_env_value(n, self.profile, example=True)[0]
             env_lines.append(f"{n}={example.get(n) or val}")
             if n not in example:
                 example_lines.append(f"{n}={ex_val}")
@@ -275,6 +418,8 @@ class RuleEngine:
             edits.append({"op": "append", "path": (proj / ".env.example").as_posix(), "content": header + "\n".join(example_lines) + "\n"})
         edits.append({"op": "append", "path": (proj / ".env").as_posix(), "content": "\n".join(env_lines) + "\n"})
         note = f" Placeholders need real values: {', '.join(placeholders)}." if placeholders else ""
+        if from_ci:
+            note += f" Values for {', '.join(from_ci)} are the ones the repository's own CI uses."
         return RepairAction(
             kind="configure_env", title=f"Provide {len(missing)} required environment variable(s)",
             rationale=f"The code reads {', '.join(missing)} without a default and fails when unset. "
@@ -308,16 +453,9 @@ class RuleEngine:
             commands=[cmd], setup_commands=[runbook], confidence=0.85)
 
     def fix_db_unreachable(self, d: Diagnosis) -> RepairAction | None:
-        db = self.profile.database
-        if "sqlalchemy" not in db.drivers or not db.url_env:
-            return None
-        return RepairAction(
-            kind="db_dev_fallback", title="Use a local SQLite database for development",
-            rationale=f"{d.message} and none is provisioned in the sandbox. The app uses SQLAlchemy, so a SQLite URL "
-                      "is a working development fallback. Flagged as degraded: production still needs the real server.",
-            file_edits=[{"op": "append", "path": (Path(self.project) / ".env").as_posix(),
-                         "content": f"{db.url_env}=sqlite:///./dev.db\n"}],
-            confidence=0.5)
+        # Not a repository defect: the database server is missing from this machine. Substituting SQLite would
+        # prove a database the project does not use, so this is reported as an environment limit instead.
+        return None
 
     # ------------------------------------------------------------ deploy/config
     def fix_config_mismatch(self, d: Diagnosis) -> RepairAction | None:

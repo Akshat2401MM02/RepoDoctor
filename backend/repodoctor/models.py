@@ -192,6 +192,7 @@ class FailureKind(str, Enum):
     DB_SCHEMA_MISSING = "db_schema_missing"
     DB_UNREACHABLE = "db_unreachable"
     PYTHON_VERSION = "python_version"
+    PACKAGING_INVALID = "packaging_invalid"
     NODE_MISSING_MODULE = "node_missing_module"
     CONFIG_MISMATCH = "config_mismatch"
     DOCKERFILE_INVALID = "dockerfile_invalid"
