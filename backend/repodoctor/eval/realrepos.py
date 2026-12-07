@@ -15,16 +15,13 @@ recorded in the results so the run can be reproduced.
 """
 from __future__ import annotations
 
-import os
 import re
-import shutil
-import stat
 import subprocess
-import sys
 from dataclasses import dataclass
 from pathlib import Path
 
 from ..agent.workspace import GIT_URL
+from ..fsutil import force_rmtree
 
 SHORTHAND = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 TREE_URL = re.compile(r"^(https://github\.com/[^/]+/[^/]+)/tree/(.+)$")
@@ -87,19 +84,9 @@ def _git(args: list[str], cwd: Path, timeout: int = 600) -> str:
     return proc.stdout.strip()
 
 
-def _force_remove(func, path, _exc) -> None:
-    """Windows: git marks pack files read-only, which makes rmtree fail; clear the bit and retry."""
-    os.chmod(path, stat.S_IWRITE)
-    func(path)
-
-
 def checkout(url: str, ref: str | None, dest: Path) -> str:
     """Shallow-fetch `ref` (default: remote HEAD) of `url` into `dest`. Returns the commit SHA."""
-    if dest.exists():
-        if sys.version_info >= (3, 12):
-            shutil.rmtree(dest, onexc=_force_remove)
-        else:  # onerror is deprecated from 3.12 but is the only option on 3.11
-            shutil.rmtree(dest, onerror=_force_remove)
+    force_rmtree(dest)
     dest.mkdir(parents=True)
     _git(["init", "-q"], dest)
     _git(["fetch", "-q", "--depth", "1", "--", url, ref or "HEAD"], dest)

@@ -5,6 +5,8 @@ from __future__ import annotations
 import subprocess
 from pathlib import Path
 
+from ..fsutil import force_rmtree
+
 EXCLUDES = ["/.repodoctor/", "/.env", "node_modules/", "__pycache__/", "*.pyc", "*.db", "*.sqlite3",
             ".pytest_cache/", "*.egg-info/", "package-lock.json"]
 # Lockfile churn from `npm install` stays out of the patch, but a lockfile the repository ships is part of it:
@@ -20,14 +22,25 @@ GIT_CONFIG = ["-c", "user.name=RepoDoctor", "-c", "user.email=bot@repodoctor.dev
 
 
 def git(ws: Path, *args: str) -> subprocess.CompletedProcess:
-    return subprocess.run(["git", "-c", f"safe.directory={ws.resolve().as_posix()}", *GIT_CONFIG, *args], cwd=ws,
+    """Run git on the workspace's own repository, and only that one.
+
+    --git-dir/--work-tree pin it: without them git searches parent folders, and a workspace lacking a valid .git
+    (runs/ lives inside the RepoDoctor checkout) would commit to, and `reset --hard`, the enclosing repository.
+    """
+    root = ws.resolve()
+    return subprocess.run(["git", f"--git-dir={(root / '.git').as_posix()}", f"--work-tree={root.as_posix()}",
+                           "-c", f"safe.directory={root.as_posix()}", *GIT_CONFIG, *args], cwd=root,
                           capture_output=True, text=True, encoding="utf-8", errors="replace")
 
 
 def snapshot(ws: Path) -> str:
     """Record the pristine state. Works whether or not the repo already has git history."""
+    if (ws / ".git").exists() and git(ws, "rev-parse", "--git-dir").returncode != 0:
+        force_rmtree(ws / ".git")  # leftovers of a .git that is no longer a repository
     if not (ws / ".git").exists():
-        git(ws, "init", "-q")
+        init = git(ws, "init", "-q")
+        if init.returncode != 0:
+            raise RuntimeError(f"git init failed in the workspace: {init.stderr.strip()[-500:]}")
     info = ws / ".git" / "info"
     info.mkdir(parents=True, exist_ok=True)
     with open(info / "exclude", "a", encoding="utf-8") as fh:

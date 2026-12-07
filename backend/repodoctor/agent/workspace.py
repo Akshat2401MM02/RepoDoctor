@@ -8,6 +8,7 @@ import uuid
 from pathlib import Path
 
 from ..config import BENCHMARK_FIXTURES, settings
+from ..fsutil import force_rmtree
 
 IGNORE = shutil.ignore_patterns(".git", "node_modules", ".venv", "venv", "__pycache__", "*.pyc",
                                 ".repodoctor", ".pytest_cache", "repodoctor.expect.json")
@@ -41,7 +42,9 @@ def acquire(repo: str, run_id: str, runs_dir: Path | None = None) -> Path:
         proc = subprocess.run(["git", "clone", "--depth", "1", loc, str(ws)], capture_output=True, text=True, timeout=600)
         if proc.returncode != 0:
             raise RuntimeError(f"git clone failed: {proc.stderr.strip()}")
-        shutil.rmtree(ws / ".git", ignore_errors=True)
+        # The clone's history is not needed, and a half-deleted .git (git's pack files are read-only on Windows)
+        # stops being a repository: git would then use the enclosing one, e.g. RepoDoctor's own checkout.
+        force_rmtree(ws / ".git")
     else:
         shutil.copytree(loc, ws, ignore=IGNORE, symlinks=True)  # never follow links out of the repo
     return ws
