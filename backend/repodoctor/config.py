@@ -26,6 +26,9 @@ class Settings:
     docker_memory: str = field(default_factory=lambda: os.getenv("REPODOCTOR_DOCKER_MEMORY", "2g"))
     docker_cpus: str = field(default_factory=lambda: os.getenv("REPODOCTOR_DOCKER_CPUS", "2"))
     docker_network: str = field(default_factory=lambda: os.getenv("REPODOCTOR_DOCKER_NETWORK", "bridge"))
+    # Full python:X.Y images include a C compiler, which packages without prebuilt wheels need (a developer
+    # machine has one too). Slim images are ~6x smaller but make such repos look broken when they are not.
+    docker_slim: bool = field(default_factory=lambda: _bool("REPODOCTOR_DOCKER_SLIM", False))
     default_python: str = field(default_factory=lambda: os.getenv("REPODOCTOR_DEFAULT_PYTHON", "3.12"))
     # LLM fallback planner (optional). Rule-based repair works without it.
     llm_provider: str = field(default_factory=lambda: os.getenv("REPODOCTOR_LLM_PROVIDER", "anthropic"))

@@ -155,3 +155,6 @@ b.add { color: var(--ok); } b.del { color: var(--bad); }
   .run-grid { grid-template-columns: 1fr; } aside { position: static; }
   .kpis { grid-template-columns: repeat(2, 1fr); } .run-row { grid-template-columns: 80px 1fr 100px; } .run-claim, .run-time { display: none; }
 }
+.bar-name a { color: inherit; }
+.bar-name .commit { display: block; color: var(--muted); font-size: 11px; }
+.bar-name .fetch-failed { display: block; color: var(--bad); font-size: 11px; }

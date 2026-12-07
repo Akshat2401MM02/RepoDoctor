@@ -33,7 +33,9 @@ repodoctor serve                      # then: cd ../frontend && npm run dev
 - Benchmark (reproduced identically on Linux and Windows): verified runnable 92% vs 23% for the
   naive baseline, false claims 0% vs 77%. Only `logic_bug` (a real code defect) stays unresolved, by design.
 - Developed on Linux; Windows-native local sandbox works (developer runs on Windows / Python 3.14).
-  Docker sandbox mode is written but has not been run yet.
+  Docker sandbox verified end to end on Linux (13 fixtures: 92% vs 31% verified, 0% vs 69% false claims; the baseline
+  scores higher than in local mode because Docker honours removed_stdlib_module's Python 3.10 pin; 3 real repos: 3/3).
+  It uses full python:X.Y images (C compiler) and mounts the host CA bundle.
 - The LLM fallback has only been tested with a scripted fake client.
 - `bench --repos` on 3 pinned real repos (local sandbox, Python 3.13): RepoDoctor 3/3 verified (itsdangerous by
   switching to Python 3.12, no file changes), 0 false claims; baseline 2/3 verified, 1 false claim.
@@ -48,4 +50,3 @@ repodoctor serve                      # then: cd ../frontend && npm run dev
 ## Next ideas
 - Grow the real-repo sample in `benchmarks/repos.example.txt` (and show real-repo results in the dashboard)
 - Database sidecar containers from docker-compose for the Postgres/MySQL rung
-- Exercise Docker sandbox mode end to end
