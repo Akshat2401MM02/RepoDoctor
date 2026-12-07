@@ -29,6 +29,34 @@ def requirements_files(root: Path) -> list[Path]:
     return found
 
 
+PY_MANIFESTS = ("pyproject.toml", "setup.py", "setup.cfg", "Pipfile")
+# Folders whose own requirements are for tooling, not for the application.
+NOT_PROJECT_DIRS = {"docs", "doc", "examples", "example", "tests", "test", "benchmarks", "scripts", "tools",
+                    "node_modules", "venv", "env"}
+BACKEND_DIR_NAMES = ("backend", "server", "api", "app", "service", "src")
+
+
+def has_python_manifest(d: Path) -> bool:
+    return any((d / m).is_file() for m in PY_MANIFESTS) or bool(requirements_files(d))
+
+
+def find_python_root(root: Path) -> str:
+    """The folder holding the Python project, relative to `root`: "" for the root itself.
+
+    Full-stack repositories often keep the API in backend/ (with its own requirements.txt and flat
+    imports such as `from models import User`) next to frontend/. That code only runs with backend/
+    as the working directory, so installs, imports, start, database and tests all run from there.
+    """
+    if has_python_manifest(root):
+        return ""
+    found = [d for d in sorted(root.iterdir()) if d.is_dir() and not d.name.startswith(".")
+             and d.name.lower() not in NOT_PROJECT_DIRS and has_python_manifest(d)]
+    if len(found) == 1:
+        return found[0].name
+    named = [d for d in found if d.name.lower() in BACKEND_DIR_NAMES]
+    return named[0].name if len(named) == 1 else ""
+
+
 def parse_requirements(path: Path, _seen: set[Path] | None = None) -> dict[str, str]:
     seen = _seen or set()
     if path in seen or not path.exists():

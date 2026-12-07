@@ -30,7 +30,7 @@ The one repository RepoDoctor doesn't fix, `logic_bug`, is a genuine off-by-one 
 | 5 | Tests pass | suite is green **and** no tests were lost (collected ≥ statically discovered) |
 | 6 | Deploy config valid | Dockerfile `COPY`/`CMD` targets exist, compose contexts exist, frontend↔backend ports agree |
 
-A rung that can't be evaluated because an earlier rung failed is reported as `SKIP`, never as a pass. A rung that doesn't apply (for example, no database) is `N/A`.
+A rung that can't be evaluated because an earlier rung failed is reported as `SKIP`, never as a pass. A rung that doesn't apply (for example, no database) is `N/A`. "Verified" also needs evidence that something ran: at least one of import, start or tests must pass. A repository where only the install rung applied is reported as *not proven*, because that usually means RepoDoctor couldn't find the code, not that the code works.
 
 ## Architecture
 
@@ -51,7 +51,7 @@ The agent is a **LangGraph** state machine ([`agent/graph.py`](backend/repodocto
 
 | Component | What it does |
 |---|---|
-| **Repository intelligence** (`analysis/`) | Uses the Python AST, not regex, to find imports, `os.environ` reads (and whether they have defaults), app objects, entrypoints, `__tablename__`s and tests. Builds a module **dependency graph**. Maps import names to PyPI distributions (`yaml → PyYAML`). Detects SQL, Alembic or script-based migrations, deploy files and the frontend's API URLs. |
+| **Repository intelligence** (`analysis/`) | Uses the Python AST, not regex, to find imports, `os.environ` reads (and whether they have defaults), app objects, entrypoints, `__tablename__`s and tests. Builds a module **dependency graph**. Maps import names to PyPI distributions (`yaml → PyYAML`). Detects SQL, Alembic or script-based migrations, deploy files and the frontend's API URLs. Finds a Python project kept in a subfolder (`backend/` next to `frontend/`), and runs its installs, imports, server, migrations and tests from there. Tells pytest tests apart from `test_*.py` files that are standalone scripts, which pytest would execute just by collecting them. |
 | **Sandbox** (`sandbox/`) | Docker runs one container per run with `--cap-drop ALL`, `no-new-privileges`, memory, CPU and PID limits, and no host secrets. It can **switch the Python interpreter** when the repo pins one, or when a pinned package predates the current Python. The local virtualenv mode is for development and CI; it switches between the Pythons installed on the machine (`pythonX.Y` on PATH, or the `py` launcher on Windows). |
 | **Diagnosis** (`diagnosis/`) | Ordered, deterministic rules turn logs into typed failures (`dependency_conflict`, `missing_env_var`, `db_schema_missing`, …), each carrying the log excerpt that triggered it. |
 | **Repair** (`repair/`) | Every fix is a *declarative* action that gets policy-checked before it runs. **Tests, conftest and CI files are protected.** Commands go through an allowlist and paths can't escape the workspace. Actions are fingerprinted so the agent never retries an identical fix. Each iteration is a git checkpoint, and **any fix that lowers the proven level is rolled back automatically**. |
@@ -95,7 +95,7 @@ Setting `ANTHROPIC_API_KEY` (or `OPENAI_API_KEY` with `REPODOCTOR_LLM_PROVIDER=o
 
 ```bash
 cd backend
-pytest -m "not e2e"   # 74 unit tests: analysis, classifier, rules, policy, API, real-repo layouts (~15 s)
+pytest -m "not e2e"   # 95 unit tests: analysis, classifier, rules, policy, API, real-repo layouts (~15 s)
 pytest -m e2e         # 4 end-to-end agent runs, including a scripted LLM that first tries to cheat
 ```
 
@@ -150,6 +150,6 @@ The first run verified none of them. The cause was RepoDoctor itself (it install
 - Built an autonomous LLM agent (LangGraph state machine) that diagnoses and repairs broken repositories in Docker sandboxes: dependency conflicts, missing packages, env vars, DB migrations, Python version drift and Docker/config errors.
 - Designed a 6-rung verification ladder (install → import → start → database → tests → deploy) with clean-room re-verification from the generated patch. On a 13-repo benchmark this cut **false "it works" claims from 77% to 0%** and raised **verified-runnable repos from 23% to 92%** compared with a naive agent baseline.
 - Built AST-based repository analysis (import→package resolution, env-var and migration detection, module dependency graph) and a deterministic failure classifier with a policy-guarded LLM fallback (protected tests, command allowlist, git-checkpoint rollback on regression).
-- Shipped a FastAPI + SSE backend with a Redis worker queue and PostgreSQL, a React/TypeScript dashboard with a live ladder, diff viewer and dependency graph, plus 78 pytest tests and GitHub Actions CI.
+- Shipped a FastAPI + SSE backend with a Redis worker queue and PostgreSQL, a React/TypeScript dashboard with a live ladder, diff viewer and dependency graph, plus 99 pytest tests and GitHub Actions CI.
 
 **Interview talking points:** why `pip install` succeeding isn't proof · reward hacking (an agent editing tests to go green) and how the policy and test-count guard stop it · why verification must happen in a clean room · rules-first versus LLM-first cost and reproducibility trade-offs · rollback on regression.

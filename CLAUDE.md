@@ -41,6 +41,11 @@ repodoctor serve                      # then: cd ../frontend && npm run dev
   switching to Python 3.12, no file changes), 0 false claims; baseline 2/3 verified, 1 false claim.
   Results in `benchmarks/results/real/`.
 - The local sandbox switches interpreters among locally installed Pythons (`pythonX.Y`, or `py -X.Y` on Windows).
+- Full-stack repos with the API in a subfolder: `profile.python_root` (e.g. `backend`). pip runs from the root with
+  `-r backend/requirements.txt`; import/start/database/tests/migrations run via `sandbox.in_project(cmd)` (`cd backend && …`).
+- `LadderResult.verified` (not `all_green`) decides success: it also needs an import, start or tests rung to PASS.
+- `test_*.py` files that are standalone scripts (own `__main__`, no pytest import) go to `profile.test_scripts` and
+  are never handed to pytest (collecting them runs them).
 
 ## Conventions
 - Never let repairs edit tests, conftest or CI. That is a core design principle.

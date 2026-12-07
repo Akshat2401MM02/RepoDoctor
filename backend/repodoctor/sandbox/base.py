@@ -53,16 +53,24 @@ class Sandbox(ABC):
     python_version: str | None = None
     history: list[CommandResult] = field(default_factory=list)
     kind: str = "abstract"
+    project_dir: str = ""   # the Python project's folder inside the workspace ("" = the root), e.g. "backend"
 
     # The repo's own .env (if any) is injected the way docker-compose `env_file` would. Projects that
     # derive their version from git tags also get a pretend version, since workspaces carry no history.
     def runtime_env(self, extra: dict[str, str] | None = None) -> dict[str, str]:
         from ..analysis.manifests import vcs_version_env
 
-        env = vcs_version_env(self.workspace)
+        project = self.workspace / self.project_dir
+        env = vcs_version_env(project)
         env.update(load_dotenv(self.workspace / ".env"))
+        if self.project_dir:
+            env.update(load_dotenv(project / ".env"))  # what the app itself reads when started from its folder
         env.update(extra or {})
         return env
+
+    def in_project(self, command: str) -> str:
+        """Run `command` from the Python project's folder (where its own imports and .env resolve)."""
+        return f"cd {self.quote(self.project_dir)} && {command}" if self.project_dir else command
 
     @abstractmethod
     def setup(self) -> CommandResult: ...
