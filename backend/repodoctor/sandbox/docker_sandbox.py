@@ -85,10 +85,6 @@ class DockerSandbox(Sandbox):
         self.image = resolve_python_image(self.python_version, self.needs_node)
 
     @property
-    def python(self) -> str:
-        return "python"
-
-    @property
     def workdir(self) -> str:
         return "/workspace"
 

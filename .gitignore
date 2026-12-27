@@ -6,6 +6,7 @@ runs/
 *.db
 node_modules/
 frontend/dist/
+*.tsbuildinfo
 .env
 # Fixtures are deliberately broken repos; some of their .env files are part of the breakage.
 !benchmarks/fixtures/**/.env

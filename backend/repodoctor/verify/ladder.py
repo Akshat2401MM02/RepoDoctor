@@ -25,6 +25,8 @@ import xml.etree.ElementTree as ET
 from collections.abc import Callable
 from pathlib import Path
 
+import yaml
+
 from ..config import settings
 from ..models import CheckResult, LadderResult, Level, RepoProfile, Status
 from ..sandbox.base import CommandResult, Sandbox
@@ -444,12 +446,8 @@ class VerificationLadder:
         """Where `docker build` may run for this Dockerfile: the context docker-compose names for it, else its own
         folder or the repository root (`docker build -f backend/Dockerfile .` is as common as `cd backend`)."""
         out: list[Path] = []
-        try:
-            import yaml
-        except ImportError:
-            yaml = None
         for f in self.profile.deploy_files:
-            if yaml is None or "compose" not in Path(f).name.lower():
+            if "compose" not in Path(f).name.lower():
                 continue
             try:
                 data = yaml.safe_load((self.ws / f).read_text(encoding="utf-8", errors="replace")) or {}
@@ -493,10 +491,6 @@ class VerificationLadder:
         return problems
 
     def _lint_compose(self, path: Path, rel: str) -> list[dict]:
-        try:
-            import yaml
-        except ImportError:
-            return []
         try:
             data = yaml.safe_load(path.read_text(encoding="utf-8", errors="replace")) or {}
         except Exception as exc:

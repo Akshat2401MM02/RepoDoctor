@@ -51,7 +51,8 @@ def _manifest_declaring(ws: Path, package: str, project: str = "") -> str | None
     return None
 
 
-def _latest_stable(versions: list[str]) -> str | None:
+def _stable_versions(versions: list[str]) -> list[Version]:
+    """The final releases among `versions`, oldest first."""
     good = []
     for v in versions:
         try:
@@ -60,19 +61,7 @@ def _latest_stable(versions: list[str]) -> str | None:
             continue
         if not pv.is_prerelease and not pv.is_devrelease:
             good.append(pv)
-    return str(max(good)) if good else None
-
-
-def _nearest_stable(versions: list[str]) -> str | None:
-    good = []
-    for v in versions:
-        try:
-            pv = Version(v)
-        except InvalidVersion:
-            continue
-        if not pv.is_prerelease and not pv.is_devrelease:
-            good.append(pv)
-    return str(min(good)) if good else None
+    return sorted(good)
 
 
 SERVER_DEPS = {
@@ -232,16 +221,17 @@ class RuleEngine:
         manifest = _manifest_declaring(self.ws, pkg, self.project)
         if not manifest:
             return None
+        stable = _stable_versions(d.data.get("available", []))
         if d.data.get("pin_predates_python"):
-            nearest = _nearest_stable(d.data.get("available", []))
-            if nearest:
+            if stable:
+                nearest = stable[0]
                 return RepairAction(
                     kind="relax_pin", title=f"Repin {pkg}{d.data.get('spec') or ''} → {pkg}=={nearest}",
                     rationale=f"{d.message}. {nearest} is the closest release this Python can install, the smallest "
                               "change from the pin (no older interpreter is available to keep it as is).",
                     file_edits=[{"op": "set_requirement", "path": manifest, "package": pkg, "spec": f"=={nearest}"}],
                     confidence=0.7)
-        latest = _latest_stable(d.data.get("available", []))
+        latest = stable[-1] if stable else None
         spec = f"=={latest}" if latest else None
         why = f"the newest stable release is {latest}" if latest else "the index lists no usable releases for the pin"
         return RepairAction(

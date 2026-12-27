@@ -41,17 +41,21 @@ class LLMClient(Protocol):
     def complete(self, system: str, user: str) -> str: ...
 
 
+def _post_json(url: str, headers: dict[str, str], body: dict) -> dict:
+    req = urllib.request.Request(url, data=json.dumps(body).encode(), headers={**headers, "content-type": "application/json"})
+    with urllib.request.urlopen(req, timeout=120) as r:
+        return json.loads(r.read())
+
+
 class AnthropicClient:
     def __init__(self, api_key: str, model: str):
         self.api_key, self.model = api_key, model
 
     def complete(self, system: str, user: str) -> str:
-        body = json.dumps({"model": self.model, "max_tokens": 4096, "system": system,
-                           "messages": [{"role": "user", "content": user}]}).encode()
-        req = urllib.request.Request("https://api.anthropic.com/v1/messages", data=body, headers={
-            "x-api-key": self.api_key, "anthropic-version": "2023-06-01", "content-type": "application/json"})
-        with urllib.request.urlopen(req, timeout=120) as r:
-            data = json.loads(r.read())
+        data = _post_json("https://api.anthropic.com/v1/messages",
+                          {"x-api-key": self.api_key, "anthropic-version": "2023-06-01"},
+                          {"model": self.model, "max_tokens": 4096, "system": system,
+                           "messages": [{"role": "user", "content": user}]})
         return "".join(b.get("text", "") for b in data.get("content", []))
 
 
@@ -60,12 +64,9 @@ class OpenAIClient:
         self.api_key, self.model, self.base_url = api_key, model, base_url
 
     def complete(self, system: str, user: str) -> str:
-        body = json.dumps({"model": self.model, "response_format": {"type": "json_object"},
-                           "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}]}).encode()
-        req = urllib.request.Request(f"{self.base_url}/chat/completions", data=body, headers={
-            "authorization": f"Bearer {self.api_key}", "content-type": "application/json"})
-        with urllib.request.urlopen(req, timeout=120) as r:
-            data = json.loads(r.read())
+        data = _post_json(f"{self.base_url}/chat/completions", {"authorization": f"Bearer {self.api_key}"},
+                          {"model": self.model, "response_format": {"type": "json_object"},
+                           "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}]})
         return data["choices"][0]["message"]["content"]
 
 
@@ -115,8 +116,8 @@ def _extract_json(text: str) -> dict:
 
 
 class LLMPlanner:
-    def __init__(self, client: LLMClient | None = None):
-        self.client = client if client is not None else default_client()
+    def __init__(self, client: LLMClient | None = None, enabled: bool = True):
+        self.client = client or (default_client() if enabled else None)
         self.calls = 0
 
     @property

@@ -89,11 +89,6 @@ class Sandbox(ABC):
     def teardown(self) -> None: ...
 
     @property
-    @abstractmethod
-    def python(self) -> str:
-        """Python executable inside the sandbox."""
-
-    @property
     def workdir(self) -> str:
         """Path of the workspace as seen from inside the sandbox."""
         return str(self.workspace)

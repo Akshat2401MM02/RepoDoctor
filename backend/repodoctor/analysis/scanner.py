@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ast
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -51,13 +52,17 @@ CREATE_TABLE_RE = re.compile(r"CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?[`\"\[]
 DECLARED_PORT_RE = re.compile(r"(?:--port[= ]|--bind[= ]\S*:|-b \S*:)(\d{2,5})\b")
 
 
-def iter_files(root: Path):
-    for path in sorted(root.rglob("*")):
-        rel = path.relative_to(root)
-        if any(part in SKIP_DIRS for part in rel.parts):
-            continue
-        if path.is_file():
-            yield path, rel
+def iter_files(root: Path, skip: set[str] = SKIP_DIRS) -> list[tuple[Path, Path]]:
+    """Every file under `root` as (path, relative path), sorted.
+
+    Skipped folders are never entered: the ladder rescans on every climb, by which time `npm install` may have
+    put tens of thousands of files in node_modules.
+    """
+    found = []
+    for folder, dirs, names in os.walk(root):
+        dirs[:] = [d for d in dirs if d not in skip]
+        found += [p for n in names if n not in skip and (p := Path(folder, n)).is_file()]
+    return [(p, p.relative_to(root)) for p in sorted(found)]
 
 
 def _is_test_file(rel: Path) -> bool:
@@ -293,7 +298,7 @@ def scan_repository(root: Path) -> RepoProfile:
         except ValueError:
             return None
 
-    files = list(iter_files(root))
+    files = iter_files(root)
     profile.file_count = len(files)
 
     # ---------------------------------------------------------------- manifests
@@ -316,7 +321,6 @@ def scan_repository(root: Path) -> RepoProfile:
     if pkg_json:
         profile.manifests.append("package.json")
         profile.ecosystems.append("node")
-        profile.node_engine = (pkg_json.get("engines") or {}).get("node")
 
     py_files = [(p, r) for p, r in files if p.suffix == ".py"]
     if py_files or any(m for m in profile.manifests if m != "package.json"):
@@ -593,8 +597,9 @@ def scan_repository(root: Path) -> RepoProfile:
     if pkg_json:
         node_declared = set(pkg_json.get("dependencies") or {}) | set(pkg_json.get("devDependencies") or {})
         # Workspaces (npm/yarn/pnpm/bun) declare dependencies in each member's own package.json.
-        for member in root.glob("**/package.json"):
-            if "node_modules" in member.parts or member == root / "package.json":
+        configs = [p for p, _ in iter_files(root, skip={"node_modules", ".git"}) if p.suffix == ".json"]
+        for member in configs:
+            if member.name != "package.json" or member == root / "package.json":
                 continue
             try:
                 data = json.loads(member.read_text(encoding="utf-8", errors="replace"))
@@ -604,8 +609,8 @@ def scan_repository(root: Path) -> RepoProfile:
                 node_declared |= set(data.get(key) or {})
         # Path aliases (tsconfig/jsconfig "paths", the "@/" and "~/" conventions) name local files, not npm packages.
         aliases = {"@/", "~/", "#"}
-        for cfg in [*root.glob("**/tsconfig*.json"), *root.glob("**/jsconfig*.json")]:
-            if "node_modules" in cfg.parts:
+        for cfg in configs:
+            if not cfg.name.startswith(("tsconfig", "jsconfig")):
                 continue
             for key in re.findall(r'"([^"]+?)\*?"\s*:\s*\[', cfg.read_text(encoding="utf-8", errors="replace")):
                 if key not in ("lib", "types", "include", "exclude", "files", "references", "rootDirs", "typeRoots"):
