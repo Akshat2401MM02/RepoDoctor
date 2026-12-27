@@ -29,6 +29,7 @@ from ..models import (
     LADDER_ORDER,
     LEVEL_LABELS,
     ActionOutcome,
+    CheckResult,
     Diagnosis,
     FailureKind,
     Iteration,
@@ -56,7 +57,6 @@ class AgentState(TypedDict, total=False):
     ladder: LadderResult
     diagnoses: list[Diagnosis]
     actions: list[RepairAction]
-    stop_reason: str
 
 
 def _noop(event: str, data: dict[str, Any]) -> None:
@@ -118,7 +118,7 @@ class RepoDoctorAgent:
         self.sandbox_mode = sandbox_mode
         self.max_iterations = max_iterations or settings.max_iterations
         self.emit = emit or _noop
-        self.llm = llm_planner if llm_planner is not None else (LLMPlanner() if use_llm else LLMPlanner(client=None))
+        self.llm = llm_planner or LLMPlanner(enabled=use_llm)
         self.runs_dir = runs_dir or settings.runs_dir
         self.attempted: set[str] = set()
         self.attempted_titles: list[str] = []
@@ -165,8 +165,7 @@ class RepoDoctorAgent:
         self.ladder = VerificationLadder(
             self.sandbox, self.profile, start_wait=settings.start_probe_seconds,
             command_timeout=settings.command_timeout,
-            on_check=lambda c: self.emit("check", c.model_dump(mode="json", exclude={"details"}) | {
-                "label": LEVEL_LABELS[c.level]}))
+            on_check=self._emit_check)
         return {}
 
     def verify(self, state: AgentState) -> AgentState:
@@ -282,8 +281,7 @@ class RepoDoctorAgent:
         final, logs = cleanroom_verify(
             self.ws, self.sandbox_mode, replay, python_version=getattr(self.sandbox, "python_version", None),
             tooling=tooling, start_wait=settings.start_probe_seconds, command_timeout=settings.command_timeout,
-            on_check=lambda c: self.emit("check", c.model_dump(mode="json", exclude={"details"}) | {
-                "label": LEVEL_LABELS[c.level], "cleanroom": True}))
+            on_check=lambda c: self._emit_check(c, cleanroom=True))
         r.cleanroom_log = logs
         if r.loop_ladder.passed > final.passed:
             self.emit("reproducibility_gap", {"loop": r.loop_ladder.scoreline(), "cleanroom": final.scoreline()})
@@ -308,12 +306,11 @@ class RepoDoctorAgent:
             r.unresolved = final_diags or self._unresolved
         r.verified_success = ladder.verified
         r.claimed_success = ladder.verified  # RepoDoctor only claims what the ladder proved
-        top = ladder.proven_level
         r.claim = describe_outcome(ladder, r.unresolved)
         r.llm_calls = self.llm.calls
         r.finished_at = utcnow()
         self._write_outputs()
-        self.emit("done", {"verified": r.verified_success, "claim": r.claim, "proven_level": top,
+        self.emit("done", {"verified": r.verified_success, "claim": r.claim, "proven_level": ladder.proven_level,
                            "changed_files": r.changed_files, "duration_s": round(r.duration_s, 1)})
         return {}
 
@@ -334,6 +331,9 @@ class RepoDoctorAgent:
         return "cleanroom"
 
     # ================================================================ helpers
+    def _emit_check(self, check: CheckResult, **extra: Any) -> None:
+        self.emit("check", check.model_dump(mode="json", exclude={"details"}) | {"label": LEVEL_LABELS[check.level]} | extra)
+
     def _git(self, *args: str) -> subprocess.CompletedProcess:
         return git(self.ws, *args)
 
@@ -406,10 +406,8 @@ class RepoDoctorAgent:
 
     # ================================================================ graph
     def build_graph(self):
-        try:
-            from langgraph.graph import END, StateGraph
-        except ImportError:  # pragma: no cover - minimal fallback runner
-            return _FallbackGraph(self)
+        from langgraph.graph import END, StateGraph
+
         g = StateGraph(AgentState)
         for name in ("analyze", "provision", "verify", "diagnose", "plan", "apply", "cleanroom", "finalize"):
             g.add_node(name, getattr(self, name))
@@ -437,25 +435,3 @@ class RepoDoctorAgent:
             raise
         assert self.report is not None
         return self.report
-
-
-class _FallbackGraph:
-    def __init__(self, agent: RepoDoctorAgent):
-        self.a = agent
-
-    def invoke(self, state: dict, config: dict | None = None) -> dict:
-        a = self.a
-        for step in (a.analyze, a.provision, a.verify):
-            state.update(step(state))
-        while True:
-            if a.route_after_verify(state) == "cleanroom":
-                break
-            state.update(a.diagnose(state))
-            state.update(a.plan(state))
-            if a.route_after_plan(state) == "cleanroom":
-                break
-            state.update(a.apply(state))
-            state.update(a.verify(state))
-        state.update(a.cleanroom(state))
-        state.update(a.finalize(state))
-        return state

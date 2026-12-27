@@ -63,10 +63,6 @@ class LocalSandbox(Sandbox):
     def bindir(self) -> Path:
         return self.venv / ("Scripts" if IS_WINDOWS else "bin")
 
-    @property
-    def python(self) -> str:
-        return str(self.bindir / ("python.exe" if IS_WINDOWS else "python"))
-
     def quote(self, arg: str) -> str:
         return subprocess.list2cmdline([arg]) if IS_WINDOWS else super().quote(arg)
 
@@ -140,11 +136,3 @@ class LocalSandbox(Sandbox):
 
     def describe(self) -> str:
         return f"local venv (python {self.interpreter_version() or sys.version.split()[0]})"
-
-
-def which(binary: str) -> bool:
-    return shutil.which(binary) is not None
-
-
-def workspace_path(p: Path) -> Path:
-    return p.resolve()

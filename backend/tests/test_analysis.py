@@ -55,3 +55,16 @@ def test_paths_are_posix_style(fixture_copy):
     p = scan_repository(fixture_copy("broken_dockerfile"))
     assert "requirements/base.txt" in p.manifests
     assert all("\\" not in f for f in p.test_files + p.deploy_files)
+
+
+def test_scan_never_enters_installed_packages(tmp_path):
+    (tmp_path / "package.json").write_text('{"dependencies": {}, "workspaces": ["web"]}', encoding="utf-8")
+    (tmp_path / "web").mkdir()
+    (tmp_path / "web" / "package.json").write_text('{"dependencies": {"left-pad": "1"}}', encoding="utf-8")
+    (tmp_path / "web" / "index.js").write_text("require('left-pad'); require('chalk')", encoding="utf-8")
+    installed = tmp_path / "node_modules" / "chalk"
+    installed.mkdir(parents=True)
+    (installed / "package.json").write_text('{"dependencies": {"chalk": "1"}}', encoding="utf-8")
+    profile = scan_repository(tmp_path)
+    assert profile.file_count == 3
+    assert profile.undeclared_imports == {"node:chalk": "chalk"}

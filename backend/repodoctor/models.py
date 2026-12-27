@@ -156,7 +156,6 @@ class RepoProfile(BaseModel):
     python_requires: str | None = None
     # Folder holding the Python project when it is not the repo root (e.g. "backend" next to "frontend").
     python_root: str = ""
-    node_engine: str | None = None
     manifests: list[str] = Field(default_factory=list)
     declared_deps: dict[str, str] = Field(default_factory=dict)   # normalized name -> spec
     used_imports: list[str] = Field(default_factory=list)         # third-party top-level imports

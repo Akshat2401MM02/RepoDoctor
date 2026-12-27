@@ -107,3 +107,13 @@ def test_action_fingerprint_is_stable():
     a = RepairAction(kind="k", title="a", rationale="r", commands=["npm install x"])
     b = RepairAction(kind="k", title="different title", rationale="other", commands=["npm install x"])
     assert a.fingerprint == b.fingerprint
+
+
+def test_no_llm_wins_over_a_configured_api_key(monkeypatch):
+    from repodoctor.agent.graph import RepoDoctorAgent
+
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "dummy")
+    monkeypatch.setattr("repodoctor.config.settings.llm_provider", "anthropic")
+    monkeypatch.setattr("repodoctor.config.settings.llm_enabled", True)
+    assert RepoDoctorAgent("logic_bug", use_llm=True).llm.available
+    assert not RepoDoctorAgent("logic_bug", use_llm=False).llm.available
